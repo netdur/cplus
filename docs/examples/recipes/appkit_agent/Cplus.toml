@@ -10,6 +10,8 @@ path = "src/main.cplus"
 [dependencies]
 stdlib       = "*"
 json         = "*"
+objc         = "*"
+quartzcore   = "*"
 appkit       = "*"
 agent_core   = "*"
 agent_appkit = "*"
