@@ -106,8 +106,12 @@ fn ask(sender: *u8, ctx: *u8) {
 // Registered from `on_attach`, deliberately LATE: a notification tapped while
 // this app was not running fired its payload before anything here existed, and
 // `app_events` latches it so registering afterwards still works.
-fn tapped(payload: str, ctx: *u8) {
-    set_label(TAP_KEY, text::from_str("tapped: ${payload}").view());
+fn tapped(payload: str, action: str, ctx: *u8) {
+    if action == "" {
+        set_label(TAP_KEY, text::from_str("tapped body: ${payload}").view());
+        return;
+    }
+    set_label(TAP_KEY, text::from_str("tapped [${action}]: ${payload}").view());
     return;
 }
 
@@ -202,6 +206,163 @@ fn with_payload(sender: *u8, ctx: *u8) {
     return;
 }
 
+// ---- actions -------------------------------------------------------------------
+
+// TWO BUTTONS ON THE NOTIFICATION. The set is registered once, at attach, and
+// named by the notification — because Apple registers categories with the
+// centre UP FRONT and a set registered after the notification was posted shows
+// nothing. Android builds them per notification and does not care, so
+// registering early is the order that works on both.
+fn register_the_actions() {
+    let _c: notifications::Outcome = notifications::clear_actions();
+    let _a: notifications::Outcome =
+        notifications::register_action("demo:mail", "reply", "Reply");
+    let _b: notifications::Outcome =
+        notifications::register_action("demo:mail", "archive", "Archive");
+
+    // A SECOND SET, three buttons, for the player below. Registering two sets
+    // up front is the ordering Apple needs and Android does not mind.
+    // NAMED PLATFORM DRAWABLES. A package ships no resources and an app's `R`
+    // class is not its to read, so platform names are the one icon vocabulary
+    // that needs nothing from the caller's build.
+    let _p: notifications::Outcome = notifications::register_action(
+        "demo:player", "prev", "Previous", icon: "ic_media_previous");
+    let _q: notifications::Outcome = notifications::register_action(
+        "demo:player", "playpause", "Play", icon: "ic_media_play");
+    let _r: notifications::Outcome = notifications::register_action(
+        "demo:player", "next", "Next", icon: "ic_media_next");
+    return;
+}
+
+// STICKY + ACTIONS + COMPACT: a persistent notification with a row of ICON
+// buttons, which is what a media-player notification looks like once the
+// MediaSession is taken out of it.
+//
+// On Android the buttons are icons rather than labels (`compact`) and pressing
+// one does NOT open the app — actions route through a broadcast, so the shade
+// stays where it is. What none of this gives is the media area of the shade,
+// the seek bar or hardware media keys: those come from a MediaSession, not from
+// the notification.
+// ---- a full-width photo --------------------------------------------------------
+//
+// The package takes a FILE PATH, which is what a real application has: an image
+// it downloaded or captured. A demo has no such file, so it writes one — the
+// PNG below is compiled in and dropped somewhere readable on first use.
+//
+// POSIX `open`/`write` rather than `fs::write_string`: this is binary and that
+// verb takes a `str`. A demo declaring three externs is more honest than a
+// stdlib gaining a bytes-write for one caller.
+
+#[link_name = "open"]
+extern fn c_open(path: *u8, flags: i32, mode: i32) -> i32;
+#[link_name = "write"]
+extern fn c_write(fd: i32, buf: *u8, n: usize) -> i64;
+#[link_name = "close"]
+extern fn c_close(fd: i32) -> i32;
+
+const ANDROID_PHOTO: str = "";
+
+const PHOTO_LEN: usize = 24706;
+
+// `#include_bytes` belongs in a `let`, not in a static initializer (E0911) —
+// the same shape `facet_android/dex.cplus` uses for its dex.
+fn photo_bytes() -> *u8 {
+    let b: *[u8; 24706] = #include_bytes("../assets_photo.png");
+    return { b as *u8 };
+}
+
+// O_WRONLY|O_CREAT|O_TRUNC = 1|512|1024 on Darwin, 1|64|512 on Linux/Android.
+// Built per platform rather than guessed: the numbers genuinely differ, and a
+// wrong O_CREAT is a file that never appears.
+fn open_flags() -> i32 {
+    if #platform() == "android" { return (1 as i32) + (64 as i32) + (512 as i32); }
+    return (1 as i32) + (512 as i32) + (1024 as i32);
+}
+
+fn photo_path() -> str {
+    if #platform() == "android" { return ANDROID_PHOTO; }
+    return "/tmp/cplus_notifications_photo.png";
+}
+
+fn write_photo() -> bool {
+    let path: str = photo_path();
+    var buf: [u8; 512] = #zero::[[u8; 512]]();
+    let cp: *u8 = { #addr_of(buf) as *u8 };
+    let n: usize = #str_len(path);
+    if n >= (511 as usize) { return false; }
+    let src: *u8 = #str_ptr(path);
+    var i: usize = 0 as usize;
+    while i < n { { *(cp + i) = { *(src + i) } }; i = i +% (1 as usize); }
+    let fd: i32 = { c_open(cp, open_flags(), 420 as i32) };
+    if fd < (0 as i32) { return false; }
+    let wrote: i64 = { c_write(fd, photo_bytes(), PHOTO_LEN) };
+    let _c: i32 = { c_close(fd) };
+    return wrote == (PHOTO_LEN as i64);
+}
+
+fn photo(sender: *u8, ctx: *u8) {
+    if !write_photo() {
+        set_label(STATUS_KEY, "could not write the demo image");
+        return;
+    }
+    // NOT `compact`: one style per notification on Android, and the facade
+    // refuses a caller that asks for both an icon row and a photo.
+    report(notifications::schedule(
+        notifications::Notification::new("demo:photo", "A photo",
+                                         body: "Expand it to see the picture.",
+                                         payload: "photo:1",
+                                         picture: photo_path())));
+    return;
+}
+
+fn player(sender: *u8, ctx: *u8) {
+    report(notifications::schedule(
+        notifications::Notification::new("demo:player", "Now playing",
+                                         body: "Three controls, and it stays.",
+                                         payload: "track:7",
+                                         category: "demo:player",
+                                         sticky: true, compact: true)));
+    return;
+}
+
+// STICKY IS ANDROID-ONLY, and this button is here to show that rather than to
+// hide it: on macOS and iOS the same call produces an ordinary, dismissible
+// notification, because those platforms have no ongoing one.
+//
+// WHAT "ONGOING" ACTUALLY BUYS on Android, measured on an emulator rather than
+// assumed — the first version of this comment said "will not swipe away", and
+// one direction plainly does:
+//
+//   the shade's Clear all   GONE while an ongoing notification is present
+//   swipe right             resists
+//   swipe left              dismisses it
+//   this app's Cancel all   removes it, as it should — the app owns it
+//
+// The last three are the platform's, not this package's. Android 14 made
+// ongoing notifications user-dismissible for apps with no foreground service,
+// and the shade implements that as a directional gesture. An app that needs one
+// to truly persist needs a foreground service.
+fn sticky(sender: *u8, ctx: *u8) {
+    report(notifications::schedule(
+        notifications::Notification::new("demo:sticky", "Sticky",
+                                         body: "Android: ongoing — no Clear all. Apple: ordinary.",
+                                         payload: "sticky:1",
+                                         sticky: true)));
+    return;
+}
+
+fn with_actions(sender: *u8, ctx: *u8) {
+    // Press Reply or Archive on the delivered notification and the readout
+    // says which — `on_tap` reports the button alongside the payload, and a
+    // tap on the body itself reports no button at all.
+    report(notifications::schedule(
+        notifications::Notification::new("demo:actions", "Two buttons",
+                                         body: "Reply or Archive — the readout says which.",
+                                         payload: "mail:99",
+                                         category: "demo:mail")));
+    return;
+}
+
 // ---- manage -------------------------------------------------------------------
 
 fn cancel_thirty(sender: *u8, ctx: *u8) {
@@ -270,6 +431,15 @@ impl Demo: component::Component {
         r3.add(ui::text_button("Replace", on_click: replace));
         r3.add(ui::text_button("Click me", on_click: with_payload));
         b.add(core::row(r3).gap(10.0).padding(4.0));
+        // A SECOND ROW rather than a fifth button: a row clips at the right
+        // edge instead of wrapping, so an overflowing one silently loses its
+        // last control. It cost a test cycle the first time.
+        var r3b: core::Builder = core::Builder::new();
+        r3b.add(ui::text_button("Two buttons", on_click: with_actions));
+        r3b.add(ui::text_button("Sticky", on_click: sticky));
+        r3b.add(ui::text_button("Player", on_click: player));
+        r3b.add(ui::text_button("Photo", on_click: photo));
+        b.add(core::row(r3b).gap(10.0).padding(4.0));
 
         b.add(heading("manage"));
         var r4: core::Builder = core::Builder::new();
@@ -290,6 +460,8 @@ impl Demo: component::Lifecycle {
     fn on_attach(ref this) {
         // LATE ON PURPOSE — see `tapped`. A notification clicked while this app
         // was closed still reaches the handler, because app_events latched it.
+        // Registered before anything is posted — see `register_the_actions`.
+        register_the_actions();
         let _t: notifications::Outcome = notifications::on_tap(tapped);
         refresh();
         return;
