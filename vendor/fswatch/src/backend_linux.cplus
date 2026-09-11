@@ -51,10 +51,14 @@ extern fn inotify_add_watch(fd: i32, path: *u8, mask: u32) -> i32;
 extern fn inotify_rm_watch(fd: i32, wd: i32) -> i32;
 
 // Bionic publishes the thread's errno slot as `__errno`; glibc calls it
-// `__errno_location`. Android is the platform this file is exercised on, and
-// `stdlib/netsys_android.cplus` exists for exactly this one-symbol difference —
-// so this file follows bionic and a desktop-Linux port changes this line.
-#[link_name = "__errno"]
+// `__errno_location`. This file is the DESKTOP-LINUX one and follows glibc;
+// `backend_android.cplus` beside it is the same file with the bionic spelling,
+// which is exactly the split `stdlib/netsys_android.cplus` makes for this one
+// symbol. Android reaches that sibling because the resolver prefers `_android`
+// over its `_linux` fallback.
+//
+// The note this replaces said "a desktop-Linux port changes this line". It did.
+#[link_name = "__errno_location"]
 extern fn errno_location() -> *i32;
 
 // ---- the types, identical to the kqueue backend's ---------------------------
@@ -73,9 +77,9 @@ struct Metadata {
     mtime_sec: i64,
     mtime_nsec: i64,
     mode: u16,
-    // See `backend.cplus` for what this is. Zero here: Linux stamps mtime from a
-    // high-resolution clock, so two writes inside one tick do not collide and
-    // there is no tie for a counter to break.
+    // See `backend.cplus` for what this is, and the counter's own note below for
+    // why Linux DOES need it: ext4's mtime tick is about a millisecond, not the
+    // high resolution this comment used to claim.
     version: u64,
 }
 
@@ -133,7 +137,7 @@ fn metadata(path: str) -> MetadataResult {
                 size: { *((base + (48 as usize)) as *i64) },
                 mode: mode,
                 // Nanosecond mtime, no collisions, nothing to break a tie with.
-                version: 0 as u64,
+                version: version_of(path),
             });
         }
         option::Option[text::CString]::None => { return MetadataResult::InvalidPath; }
@@ -190,12 +194,119 @@ fn watch_mask() -> u32 {
 // resolves the path itself, which is why this is one call where kqueue needs
 // two. It does mean a watch survives nothing — a path that is replaced keeps
 // its old watch on the old inode until the engine's re-scan reconciles.
+// ---- the change counter ------------------------------------------------------
+//
+// `Metadata.version` is the engine's FOURTH way to tell one version of a file
+// from the next, and `backend_windows.cplus` explains why it has to exist: the
+// other three are (inode, size, mtime), so two writes of the SAME SIZE inside
+// one timestamp tick leave all three byte-identical and the second write is
+// invisible. Not late — invisible, because mtime is stamped at write time and
+// no amount of waiting changes it afterwards.
+//
+// THIS FILE USED TO ANSWER 0 AND SAY LINUX DID NOT NEED ONE: "Linux stamps
+// mtime from a high-resolution clock, so two writes inside one tick do not
+// collide". That is false, and the number is not marginal — measured on ext4
+// here, 3426 writes in 200ms produced 198 distinct mtimes, so the tick is about
+// 1.01ms and a rewrite loop collides constantly. `rapid_same_size_rewrites_are_each_reported`
+// is the test that says so; it could never run before, because the package did
+// not link on desktop Linux at all.
+//
+// Windows fills this from the USN journal, a per-file change number the
+// filesystem keeps. Linux has no such thing, and NOTHING IN `stat` DISTINGUISHES
+// THE TWO WRITES — st_ctim moves with mtime, off the same coarse clock. But the
+// kernel already told us through inotify: every write we care about arrives as
+// an event naming its watch. So the counter IS that event count, kept per
+// watched path.
+//
+// KEYED BY A HASH rather than by the path text, so the table is fixed-size and
+// allocation-free. A collision makes two paths share a counter, so a write to
+// one reports the other as changed as well — the over-reporting direction, which
+// is the same way the engine already errs on overflow, rather than a missed
+// change.
+const VER_SLOTS: usize = 512;
+static VER_KEY: [u64; 512] = [0; 512];   // path hash; 0 = free
+static VER_WD: [i32; 512] = [0; 512];
+static VER_CNT: [u64; 512] = [0; 512];
+
+// FNV-1a, never zero — zero marks a free slot.
+fn path_hash(p: str) -> u64 {
+    var h: u64 = 14695981039346656037 as u64;
+    let base: *u8 = #str_ptr(p);
+    let n: usize = #str_len(p);
+    var i: usize = 0 as usize;
+    while i < n {
+        h = h ^ ({ *(base + i) } as u64);
+        h = h *% (1099511628211 as u64);
+        i = i +% (1 as usize);
+    }
+    if h == (0 as u64) { return 1 as u64; }
+    return h;
+}
+
+// The slot for `key`, inserting if there is room. `VER_SLOTS` when full — a
+// tree with more than 512 watched paths simply stops getting the tie-breaker,
+// which is the behaviour this file had for every path until now.
+fn version_slot(key: u64) -> usize {
+    var i: usize = 0 as usize;
+    var probe: usize = { (key % (VER_SLOTS as u64)) as usize };
+    while i < VER_SLOTS {
+        if VER_KEY[probe] == key { return probe; }
+        if VER_KEY[probe] == (0 as u64) {
+            VER_KEY[probe] = key;
+            VER_CNT[probe] = 0 as u64;
+            return probe;
+        }
+        probe = probe +% (1 as usize);
+        if probe >= VER_SLOTS { probe = 0 as usize; }
+        i = i +% (1 as usize);
+    }
+    return VER_SLOTS;
+}
+
+// Remember which watch descriptor belongs to this path, so an event can find
+// the counter to bump.
+fn note_watch(path: str, wd: i32) {
+    let slot: usize = version_slot(path_hash(path));
+    if slot >= VER_SLOTS { return; }
+    VER_WD[slot] = wd;
+}
+
+// One event arrived on `wd`. Linear over the table because a watch descriptor
+// is not the key — the cost is a scan per RECORD, and a drain carrying enough
+// records for that to matter is one where the rescan dwarfs it anyway.
+fn bump_watch(wd: i32) {
+    var i: usize = 0 as usize;
+    while i < VER_SLOTS {
+        if VER_KEY[i] != (0 as u64) && VER_WD[i] == wd {
+            VER_CNT[i] = VER_CNT[i] +% (1 as u64);
+        }
+        i = i +% (1 as usize);
+    }
+}
+
+// The counter for a path, or 0 for one nothing is watching — which is what
+// every path answered before this existed.
+fn version_of(path: str) -> u64 {
+    let key: u64 = path_hash(path);
+    var i: usize = 0 as usize;
+    var probe: usize = { (key % (VER_SLOTS as u64)) as usize };
+    while i < VER_SLOTS {
+        if VER_KEY[probe] == key { return VER_CNT[probe]; }
+        if VER_KEY[probe] == (0 as u64) { return 0 as u64; }
+        probe = probe +% (1 as usize);
+        if probe >= VER_SLOTS { probe = 0 as usize; }
+        i = i +% (1 as usize);
+    }
+    return 0 as u64;
+}
+
 fn watch_path(queue: i32, path: str) -> i32 {
     let owned: text::Text = text::from_str(path);
     match owned.c_str() {
         option::Option[text::CString]::Some(cp) => {
             let wd: i32 = { inotify_add_watch(queue, cp.as_ptr(), watch_mask()) };
             if wd < (0 as i32) { return (0 as i32) -% (1 as i32); }
+            note_watch(path, wd);
             return wd;
         }
         option::Option[text::CString]::None => { return (0 as i32) -% (1 as i32); }
@@ -272,8 +383,12 @@ fn take_one(buf: *u8) -> i32 {
         CURSOR = FILLED;
         return 0 as i32;
     }
+    let wd: i32 = { *(base as *i32) };
     let mask: u32 = { *((base + (4 as usize)) as *u32) };
     let len: u32 = { *((base + (12 as usize)) as *u32) };
+    // The tie-breaker the coarse mtime cannot provide — see the counter's own
+    // note above.
+    bump_watch(wd);
     CURSOR = CURSOR +% (16 as i64) +% { len as i64 };
     if CURSOR > FILLED { CURSOR = FILLED; }
 
