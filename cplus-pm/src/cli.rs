@@ -32,7 +32,11 @@ usage:
                                   costs, and download it. No Gradle.
   cpc pm remove DIR NAME          delete DIR/vendor/NAME (the project copy;
                                   the shared store is never touched)
-  cpc pm manifest [DIR]           parse DIR/Cplus.toml and print normalized JSON
+  cpc pm manifest [DIR]           parse DIR/Cplus.toml and print normalized JSON SBOM
+  cpc pm verify [DIR]             offline integrity check against DIR/Cplus.lock
+  cpc pm audit [DIR]              evaluate [policy] (licenses, lockfile, D9 conflicts)
+                                  and optional OSV advisory DB (--advisory-db PATH, --format json)
+  cpc pm check-policy [DIR]       alias for `cpc pm audit`
   cpc pm maven [WHAT] [DIR]       what the Maven closure gives an Android
                                   build, resolved offline from the local repo.
                                   WHAT: list (default — the priced closure),
@@ -47,6 +51,7 @@ usage:
 
 install/update/add flags:
   --local                install into DIR/vendor/ instead of the store
+  --locked               refuse to modify Cplus.lock; fail if any remote dep is missing or mismatches
   --store DIR            store root (default $CPLUS_HOME, else ~/.cplus)
   --cache DIR            clone cache (default <store>/cache)
   --repo-url URL         override every clone URL (local path = offline)
@@ -86,7 +91,9 @@ pub fn run_with_toolchain(
         Some("update") => update_cmd(&args[1..], toolchain),
         Some("add") => add_cmd(&args[1..], toolchain),
         Some("remove") => remove_cmd(&args[1..]),
-        Some("manifest") => manifest_cmd(&args[1..]),
+        Some("manifest") => manifest_cmd(&args[1..], toolchain),
+        Some("verify") => verify_cmd(&args[1..], toolchain),
+        Some("audit" | "check-policy") => audit_cmd(&args[1..], toolchain),
         Some("maven") => maven_cmd(&args[1..], toolchain),
         Some(command) => Err(format!("unknown command `{command}`\n\n{USAGE}")),
     }
@@ -439,13 +446,16 @@ fn remove_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn manifest_cmd(args: &[String]) -> Result<(), String> {
+fn manifest_cmd(args: &[String], toolchain: Option<ToolchainContext>) -> Result<(), String> {
     if args.len() > 1 {
         return Err(format!("manifest accepts at most one DIR\n\n{USAGE}"));
     }
 
     // Accept either a project directory or a direct path to a Cplus.toml.
-    let arg = args.first().map(PathBuf::from).unwrap_or_default();
+    let arg = args
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     let manifest = if arg.is_file() {
         Manifest::load(&arg)
     } else {
@@ -453,15 +463,103 @@ fn manifest_cmd(args: &[String]) -> Result<(), String> {
     }
     .map_err(|err| err.to_string())?;
 
+    let mut options = InstallOptions::new();
+    options.toolchain = toolchain;
+    let packages = vendor::collect_sbom(&manifest.root, &options);
+
     let json = serde_json::json!({
         "name": manifest.name,
         "version": manifest.version,
+        "license": manifest.license,
         "dependencies": manifest.deps,
+        "packages": packages,
     });
     println!(
         "{}",
         serde_json::to_string_pretty(&json).map_err(|err| err.to_string())?
     );
+    Ok(())
+}
+
+fn verify_cmd(args: &[String], toolchain: Option<ToolchainContext>) -> Result<(), String> {
+    let Parsed {
+        positional, options, ..
+    } = match parse_install_args(args, toolchain)? {
+        Some(parsed) => parsed,
+        None => return Ok(()),
+    };
+    if positional.len() > 1 {
+        return Err(format!("verify takes at most one project DIR\n\n{USAGE}"));
+    }
+    let project_dir = PathBuf::from(positional.first().map(String::as_str).unwrap_or("."));
+    let report = vendor::verify(&project_dir, &options).map_err(|err| err.to_string())?;
+    if report.verified.is_empty() {
+        println!("verified: no remote packages locked (pure toolchain dependencies)");
+    } else {
+        println!(
+            "verified {} locked remote package(s): {}",
+            report.verified.len(),
+            report.verified.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn audit_cmd(args: &[String], toolchain: Option<ToolchainContext>) -> Result<(), String> {
+    let mut format_json = false;
+    let mut advisory_db: Option<PathBuf> = None;
+    let mut filtered = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--format" => {
+                let fmt = iter
+                    .next()
+                    .ok_or_else(|| "--format requires a value (human or json)".to_string())?;
+                match fmt.as_str() {
+                    "json" => format_json = true,
+                    "human" => format_json = false,
+                    other => return Err(format!("unknown --format `{other}` (expected human or json)")),
+                }
+            }
+            "--advisory-db" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--advisory-db requires a file path".to_string())?;
+                advisory_db = Some(PathBuf::from(path));
+            }
+            _ => filtered.push(arg.clone()),
+        }
+    }
+
+    let Parsed {
+        positional, options, ..
+    } = match parse_install_args(&filtered, toolchain)? {
+        Some(parsed) => parsed,
+        None => return Ok(()),
+    };
+    if positional.len() > 1 {
+        return Err(format!("audit takes at most one project DIR\n\n{USAGE}"));
+    }
+    let project_dir = PathBuf::from(positional.first().map(String::as_str).unwrap_or("."));
+    let report = crate::audit::audit(&project_dir, &options, advisory_db.as_deref())?;
+    if format_json {
+        print!("{}", crate::audit::format_ndjson(&report));
+    } else if report.findings.is_empty() {
+        println!("audit ok: {} package(s) checked, 0 issues", report.packages_checked);
+    } else {
+        for f in &report.findings {
+            eprintln!("[{}] {}: {}", f.code, f.package, f.message);
+        }
+        eprintln!(
+            "audit failed: {} issue(s) across {} package(s)",
+            report.findings.len(),
+            report.packages_checked
+        );
+    }
+    if report.has_errors() {
+        return Err(format!("{} policy/advisory issue(s) found", report.findings.len()));
+    }
     Ok(())
 }
 
@@ -500,6 +598,7 @@ fn parse_install_args(
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--local" => options.local = true,
+            "--locked" => options.locked = true,
             "--platform" => platforms.push(take("--platform", &mut iter)?),
             "--maven" => maven = Some(take("--maven", &mut iter)?),
             "--m2" => options.m2_root = Some(PathBuf::from(take("--m2", &mut iter)?)),

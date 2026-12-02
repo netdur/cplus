@@ -2,6 +2,7 @@
 name    = "facet"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # facet — the UI vocabulary: 38 generated + 4 hand-written controls, the
 # platform-free tier (Stage 3), and the mount seam a backend fills.

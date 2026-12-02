@@ -2,6 +2,7 @@
 name    = "facet_runtime"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # facet_runtime — the boot facade. `import "facet_runtime/runtime"` starts an
 # app: the resolver's platform override on the filename picks runtime_macos /

@@ -1,0 +1,1431 @@
+// vendor/http_server — Async HTTP/1.1 + SSE + RFC 6455 WebSocket server & router.
+//
+// Built directly on `stdlib/net` (async `TcpListener`/`TcpStream`), Track 1
+// (`wake::WakeSignal`, `future::select2`, `executor::spawn_local`), Track 2
+// (`stdlib/codec` + `json` typed JSON extractors/responders), and `http/http`
+// shared HTTP vocabulary (`Method`, `Header`).
+
+import "stdlib/text" as text;
+import "stdlib/vec" as vec;
+import "stdlib/option" as option;
+import "stdlib/result" as result;
+import "stdlib/status" as status;
+import "stdlib/string_map" as string_map;
+import "stdlib/str" as strx;
+import "stdlib/url" as url;
+import "stdlib/base64" as base64;
+import "stdlib/codec" as codec;
+import "stdlib/net" as net;
+import "stdlib/future" as future;
+import "stdlib/executor" as executor;
+import "stdlib/wake" as wake;
+import "http/http" as http;
+import "http/sse" as sse;
+import "json/json" as json;
+
+const MAX_HEADER_BYTES: usize = 65536;
+const MAX_BODY_BYTES: usize = 16777216;
+
+// ==========================================================================
+// Request & Response Vocabulary
+// ==========================================================================
+
+struct ServerRequest {
+    method: http::Method,
+    path: text::Text,
+    query: text::Text,
+    headers: vec::Vec[http::Header],
+    body: vec::Vec[u8],
+    params: string_map::StringMap[text::Text],
+}
+
+impl ServerRequest {
+    fn header(this, name: str) -> option::Option[text::Text] {
+        var i: usize = 0 as usize;
+        while i < this.headers.count() {
+            guard let option::Option::Some(h) = this.headers.at_ptr(i) else { break; };
+            if { (*h).name.equals_ignoring_case(name) } {
+                return option::Option[text::Text]::Some({ (*h).value.clone() });
+            }
+            i = i +% (1 as usize);
+        }
+        return option::Option[text::Text]::None;
+    }
+
+    fn param(this, name: str) -> option::Option[text::Text] {
+        match this.params.get_ptr(name) {
+            option::Option::Some(v) => {
+                return option::Option[text::Text]::Some({ (*v).clone() });
+            }
+            option::Option::None => {
+                return option::Option[text::Text]::None;
+            }
+        }
+    }
+
+    fn query_param(this, name: str) -> option::Option[text::Text] {
+        let q: str = this.query.view();
+        if #str_len(q) == (0 as usize) {
+            return option::Option[text::Text]::None;
+        }
+        // Scan key=value pairs split by '&'.
+        let n: usize = #str_len(q);
+        let p: *u8 = #str_ptr(q);
+        var pos: usize = 0 as usize;
+        while pos < n {
+            var amp: usize = pos;
+            while amp < n && { *(p + amp) } != 38u8 { amp = amp +% (1 as usize); }
+            var eq: usize = pos;
+            while eq < amp && { *(p + eq) } != 61u8 { eq = eq +% (1 as usize); }
+            let k: str = { #str_from_raw_parts(p + pos, eq -% pos) };
+            if k == name {
+                if eq < amp {
+                    let v: str = { #str_from_raw_parts(p + (eq +% (1 as usize)), amp -% eq -% (1 as usize)) };
+                    return option::Option[text::Text]::Some(url::decode(v));
+                }
+                return option::Option[text::Text]::Some(text::new());
+            }
+            pos = amp +% (1 as usize);
+        }
+        return option::Option[text::Text]::None;
+    }
+
+    fn body_text(this) -> text::Text {
+        return text::from_str(this.body.as_byte_view());
+    }
+
+    fn decode_json[T: codec::Decode](this) -> result::Result[T, codec::DecodeError] {
+        return json::decode_from_str::[T](this.body.as_byte_view());
+    }
+}
+
+struct ServerResponse {
+    status: i32,
+    headers: vec::Vec[http::Header],
+    body: vec::Vec[u8],
+}
+
+impl ServerResponse {
+    fn new(status: i32 = 200) -> ServerResponse {
+        return ServerResponse {
+            status: status,
+            headers: vec::new::[http::Header](),
+            body: vec::new::[u8](),
+        };
+    }
+
+    fn text(body: str, status: i32 = 200) -> ServerResponse {
+        var resp: ServerResponse = ServerResponse::new(status: status);
+        let _h: status::Status = resp.set_header("Content-Type", to: "text/plain; charset=utf-8");
+        let _b: status::Status = resp.body.append_slice({ #slice_from_raw_parts(#str_ptr(body), #str_len(body)) });
+        return resp;
+    }
+
+    fn ok(body: str) -> ServerResponse {
+        return ServerResponse::text(body, status: 200);
+    }
+
+    fn json_raw(body: str, status: i32 = 200) -> ServerResponse {
+        var resp: ServerResponse = ServerResponse::new(status: status);
+        let _h: status::Status = resp.set_header("Content-Type", to: "application/json");
+        let _b: status::Status = resp.body.append_slice({ #slice_from_raw_parts(#str_ptr(body), #str_len(body)) });
+        return resp;
+    }
+
+    fn json[T: codec::Encode](value: T, status: i32 = 200) -> ServerResponse {
+        let wire: text::Text = json::encode_to_text::[T](value);
+        return ServerResponse::json_raw(wire.view(), status: status);
+    }
+
+    fn bad_request(message: str) -> ServerResponse {
+        return ServerResponse::text(message, status: 400);
+    }
+
+    fn unauthorized(message: str = "unauthorized") -> ServerResponse {
+        return ServerResponse::text(message, status: 401);
+    }
+
+    fn not_found() -> ServerResponse {
+        return ServerResponse::text("not found", status: 404);
+    }
+
+    fn method_not_allowed() -> ServerResponse {
+        return ServerResponse::text("method not allowed", status: 405);
+    }
+
+    fn payload_too_large() -> ServerResponse {
+        return ServerResponse::text("payload too large", status: 413);
+    }
+
+    fn set_header(ref this, name: str, to: str) -> status::Status {
+        var i: usize = 0 as usize;
+        while i < this.headers.count() {
+            guard let option::Option::Some(h) = this.headers.at_ptr(i) else { break; };
+            if { (*h).name.equals_ignoring_case(name) } {
+                return this.headers.set(
+                    http::Header { name: text::from_str(name), value: text::from_str(to) },
+                    i,
+                );
+            }
+            i = i +% (1 as usize);
+        }
+        return this.headers.append(
+            http::Header { name: text::from_str(name), value: text::from_str(to) },
+        );
+    }
+}
+
+fn _reason_phrase(code: i32) -> str {
+    if code == 101 { return "Switching Protocols"; }
+    if code == 200 { return "OK"; }
+    if code == 201 { return "Created"; }
+    if code == 202 { return "Accepted"; }
+    if code == 204 { return "No Content"; }
+    if code == 400 { return "Bad Request"; }
+    if code == 401 { return "Unauthorized"; }
+    if code == 403 { return "Forbidden"; }
+    if code == 404 { return "Not Found"; }
+    if code == 405 { return "Method Not Allowed"; }
+    if code == 413 { return "Payload Too Large"; }
+    if code == 415 { return "Unsupported Media Type"; }
+    if code == 500 { return "Internal Server Error"; }
+    return "OK";
+}
+
+// ==========================================================================
+// SSE Streaming Response Writer
+// ==========================================================================
+
+struct SseWriter {
+    _stream: net::TcpStream,
+    _finished: bool,
+}
+
+fn _format_hex_usize(val: usize) -> text::Text {
+    var v: usize = val;
+    if v == (0 as usize) { return text::from_str("0"); }
+    var tmp: [u8; 20] = [0u8; 20];
+    var len: usize = 0 as usize;
+    while v > (0 as usize) {
+        let d: u8 = (v & (15 as usize)) as u8;
+        tmp[len] = if d < 10u8 { 48u8 +% d } else { 87u8 +% d };
+        v = v >> (4 as u32);
+        len = len +% (1 as usize);
+    }
+    var rev: [u8; 20] = [0u8; 20];
+    var i: usize = 0 as usize;
+    while i < len {
+        rev[i] = tmp[len -% (1 as usize) -% i];
+        i = i +% (1 as usize);
+    }
+    return text::from_str({ #str_from_raw_parts(#addr_of(rev[0]), len) });
+}
+
+impl SseWriter {
+    async fn _write_chunk(ref this, payload: str) -> status::Status {
+        let n: usize = #str_len(payload);
+        if n == (0 as usize) { return status::Status::Ok; }
+        let hex: text::Text = _format_hex_usize(n);
+        var frame: text::Text = text::new();
+        let _a: status::Status = frame.append(hex.view());
+        let _b: status::Status = frame.append("\r\n");
+        let _c: status::Status = frame.append(payload);
+        let _d: status::Status = frame.append("\r\n");
+        let sl: u8[] = { #slice_from_raw_parts(#str_ptr(frame.view()), #str_len(frame.view())) };
+        match await this._stream.write_slice_async(sl) {
+            result::Result::Ok(_) => { return status::Status::Ok; }
+            result::Result::Err(_) => { return status::Status::Cancelled; }
+        }
+    }
+
+    async fn send_event(ref this, event: str, data: str, id: str = "") -> status::Status {
+        var block: text::Text = text::new();
+        if #str_len(event) > (0 as usize) {
+            let _e0: status::Status = block.append("event: ");
+            let _e1: status::Status = block.append(event);
+            let _e2: status::Status = block.append("\n");
+        }
+        if #str_len(id) > (0 as usize) {
+            let _i0: status::Status = block.append("id: ");
+            let _i1: status::Status = block.append(id);
+            let _i2: status::Status = block.append("\n");
+        }
+        // Split multi-line `data` across separate `data: ` lines per SSE spec.
+        let n: usize = #str_len(data);
+        let p: *u8 = #str_ptr(data);
+        var start: usize = 0 as usize;
+        var pos: usize = 0 as usize;
+        while pos <= n {
+            if pos == n || { *(p + pos) } == 10u8 {
+                let _d0: status::Status = block.append("data: ");
+                if pos > start {
+                    let seg: str = { #str_from_raw_parts(p + start, pos -% start) };
+                    let _d1: status::Status = block.append(seg);
+                }
+                let _d2: status::Status = block.append("\n");
+                start = pos +% (1 as usize);
+            }
+            pos = pos +% (1 as usize);
+        }
+        let _end: status::Status = block.append("\n");
+        return await this._write_chunk(block.view());
+    }
+
+    async fn send_json[T: codec::Encode](ref this, event: str, value: T, id: str = "") -> status::Status {
+        let wire: text::Text = json::encode_to_text::[T](value);
+        return await this.send_event(event, wire.view(), id: id);
+    }
+
+    async fn finish(ref this) -> status::Status {
+        if this._finished { return status::Status::Ok; }
+        this._finished = true;
+        let end_chunk: str = "0\r\n\r\n";
+        let sl: u8[] = { #slice_from_raw_parts(#str_ptr(end_chunk), #str_len(end_chunk)) };
+        match await this._stream.write_slice_async(sl) {
+            result::Result::Ok(_) => { return status::Status::Ok; }
+            result::Result::Err(_) => { return status::Status::Cancelled; }
+        }
+    }
+}
+
+// ==========================================================================
+// RFC 6455 WebSocket (Pure Portable SHA-1 + Framing)
+// ==========================================================================
+
+fn _rol32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> ((32 as u32) -% n));
+}
+
+// Pure portable RFC 3174 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
+fn _sha1_20(data: str) -> [u8; 20] {
+    let orig_len: usize = #str_len(data);
+    let p: *u8 = #str_ptr(data);
+    var msg: vec::Vec[u8] = vec::new::[u8]();
+    var i: usize = 0 as usize;
+    while i < orig_len {
+        let _a: status::Status = msg.append({ *(p + i) });
+        i = i +% (1 as usize);
+    }
+    let _p1: status::Status = msg.append(0x80u8);
+    while (msg.count() % (64 as usize)) != (56 as usize) {
+        let _pz: status::Status = msg.append(0u8);
+    }
+    let bit_len: u64 = (orig_len as u64) *% (8 as u64);
+    var shift: i32 = 56 as i32;
+    while shift >= (0 as i32) {
+        let _pb: status::Status = msg.append(((bit_len >> (shift as u32)) & (0xff as u64)) as u8);
+        shift = shift -% (8 as i32);
+    }
+
+    var h0: u32 = 0x67452301 as u32;
+    var h1: u32 = 0xEFCDAB89 as u32;
+    var h2: u32 = 0x98BADCFE as u32;
+    var h3: u32 = 0x10325476 as u32;
+    var h4: u32 = 0xC3D2E1F0 as u32;
+
+    let total: usize = msg.count();
+    let ms: u8[] = msg.as_slice();
+    let mp: *u8 = { #slice_ptr(ms) };
+    var off: usize = 0 as usize;
+    while off < total {
+        var w: [u32; 80] = [0u32; 80];
+        var j: usize = 0 as usize;
+        while j < (16 as usize) {
+            let b0: u32 = { *(mp + (off +% (j *% (4 as usize)))) } as u32;
+            let b1: u32 = { *(mp + (off +% (j *% (4 as usize)) +% (1 as usize))) } as u32;
+            let b2: u32 = { *(mp + (off +% (j *% (4 as usize)) +% (2 as usize))) } as u32;
+            let b3: u32 = { *(mp + (off +% (j *% (4 as usize)) +% (3 as usize))) } as u32;
+            w[j] = (b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3;
+            j = j +% (1 as usize);
+        }
+        while j < (80 as usize) {
+            w[j] = _rol32(
+                w[j -% (3 as usize)] ^ w[j -% (8 as usize)] ^ w[j -% (14 as usize)] ^ w[j -% (16 as usize)],
+                1 as u32,
+            );
+            j = j +% (1 as usize);
+        }
+
+        var a: u32 = h0;
+        var b: u32 = h1;
+        var c: u32 = h2;
+        var d: u32 = h3;
+        var e: u32 = h4;
+        var r: usize = 0 as usize;
+        while r < (80 as usize) {
+            var f: u32 = 0 as u32;
+            var k: u32 = 0 as u32;
+            if r < (20 as usize) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999 as u32;
+            } else if r < (40 as usize) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1 as u32;
+            } else if r < (60 as usize) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDC as u32;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6 as u32;
+            }
+            let temp: u32 = _rol32(a, 5 as u32) +% f +% e +% k +% w[r];
+            e = d;
+            d = c;
+            c = _rol32(b, 30 as u32);
+            b = a;
+            a = temp;
+            r = r +% (1 as usize);
+        }
+        h0 = h0 +% a;
+        h1 = h1 +% b;
+        h2 = h2 +% c;
+        h3 = h3 +% d;
+        h4 = h4 +% e;
+        off = off +% (64 as usize);
+    }
+
+    var out: [u8; 20] = [0u8; 20];
+    let hs: [u32; 5] = [h0, h1, h2, h3, h4];
+    var hi: usize = 0 as usize;
+    while hi < (5 as usize) {
+        let v: u32 = hs[hi];
+        out[hi *% (4 as usize)] = ((v >> (24 as u32)) & (0xff as u32)) as u8;
+        out[(hi *% (4 as usize)) +% (1 as usize)] = ((v >> (16 as u32)) & (0xff as u32)) as u8;
+        out[(hi *% (4 as usize)) +% (2 as usize)] = ((v >> (8 as u32)) & (0xff as u32)) as u8;
+        out[(hi *% (4 as usize)) +% (3 as usize)] = (v & (0xff as u32)) as u8;
+        hi = hi +% (1 as usize);
+    }
+    return out;
+}
+
+// RFC 6455 §1.3 handshake accept key: Base64(SHA-1(client_key + GUID)).
+fn websocket_accept_key(client_key: str) -> text::Text {
+    var combined: text::Text = text::from_str(client_key.trim());
+    let _g: status::Status = combined.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest: [u8; 20] = _sha1_20(combined.view());
+    return base64::encode_bytes(#addr_of(digest[0]), 20 as usize);
+}
+
+enum WsMessage {
+    Text(text::Text),
+    Binary(vec::Vec[u8]),
+    Ping(vec::Vec[u8]),
+    Pong(vec::Vec[u8]),
+    Close,
+}
+
+struct WebSocket {
+    _stream: net::TcpStream,
+    _buf: vec::Vec[u8],
+    _closed: bool,
+}
+
+fn _take_prefix_vec(ref buf: vec::Vec[u8], count: usize) -> vec::Vec[u8] {
+    let n: usize = buf.count();
+    var take_n: usize = count;
+    if take_n > n { take_n = n; }
+    let s: u8[] = buf.as_slice();
+    let p: *u8 = { #slice_ptr(s) };
+    var out: vec::Vec[u8] = vec::new::[u8]();
+    var i: usize = 0 as usize;
+    while i < take_n {
+        let _a: status::Status = out.append({ *(p + i) });
+        i = i +% (1 as usize);
+    }
+    var rest: vec::Vec[u8] = vec::new::[u8]();
+    var j: usize = take_n;
+    while j < n {
+        let _b: status::Status = rest.append({ *(p + j) });
+        j = j +% (1 as usize);
+    }
+    buf = rest;
+    return out;
+}
+
+impl WebSocket {
+    async fn _ensure(ref this, need: usize) -> bool {
+        while this._buf.count() < need {
+            guard let result::Result::Ok(n) = await this._stream.read_into_async(this._buf, 4096 as usize) else {
+                return false;
+            };
+            if n == (0 as usize) { return false; }
+        }
+        return true;
+    }
+
+    async fn _send_frame(ref this, opcode: u8, data: u8[]) -> status::Status {
+        let n: usize = #slice_len(data);
+        var hdr: vec::Vec[u8] = vec::new::[u8]();
+        let _b0: status::Status = hdr.append(0x80u8 | (opcode & 0x0fu8)); // FIN=1
+        if n < (126 as usize) {
+            let _b1: status::Status = hdr.append(n as u8);
+        } else if n <= (65535 as usize) {
+            let _b1: status::Status = hdr.append(126u8);
+            let _b2: status::Status = hdr.append(((n >> (8 as u32)) & (0xff as usize)) as u8);
+            let _b3: status::Status = hdr.append((n & (0xff as usize)) as u8);
+        } else {
+            let _b1: status::Status = hdr.append(127u8);
+            let n64: u64 = n as u64;
+            var sh: i32 = 56 as i32;
+            while sh >= (0 as i32) {
+                let _bx: status::Status = hdr.append(((n64 >> (sh as u32)) & (0xff as u64)) as u8);
+                sh = sh -% (8 as i32);
+            }
+        }
+        let _bd: status::Status = hdr.append_slice(data);
+        match await this._stream.write_slice_async(hdr.as_slice()) {
+            result::Result::Ok(_) => { return status::Status::Ok; }
+            result::Result::Err(_) => { return status::Status::Cancelled; }
+        }
+    }
+
+    async fn send_text(ref this, msg: str) -> status::Status {
+        return await this._send_frame(1u8, { #slice_from_raw_parts(#str_ptr(msg), #str_len(msg)) });
+    }
+
+    async fn send_binary(ref this, data: u8[]) -> status::Status {
+        return await this._send_frame(2u8, data);
+    }
+
+    async fn send_pong(ref this, data: u8[]) -> status::Status {
+        return await this._send_frame(10u8, data);
+    }
+
+    async fn close(ref this) -> status::Status {
+        if this._closed { return status::Status::Ok; }
+        this._closed = true;
+        let empty: vec::Vec[u8] = vec::new::[u8]();
+        return await this._send_frame(8u8, empty.as_slice());
+    }
+
+    // Receive the next WebSocket message (handles masked client frames per RFC 6455).
+    async fn recv(ref this) -> result::Result[option::Option[WsMessage], result::IoError] {
+        if this._closed {
+            return result::Result[option::Option[WsMessage], result::IoError]::Ok(
+                option::Option[WsMessage]::None
+            );
+        }
+        if !(await this._ensure(2 as usize)) {
+            this._closed = true;
+            return result::Result[option::Option[WsMessage], result::IoError]::Ok(
+                option::Option[WsMessage]::None
+            );
+        }
+        let h2: vec::Vec[u8] = _take_prefix_vec(this._buf, 2 as usize);
+        let hs: u8[] = h2.as_slice();
+        let hp: *u8 = { #slice_ptr(hs) };
+        let b0: u8 = { *hp };
+        let b1: u8 = { *(hp + (1 as usize)) };
+        let opcode: u8 = b0 & 0x0fu8;
+        let masked: bool = (b1 & 0x80u8) != 0u8;
+        var plen: usize = (b1 & 0x7fu8) as usize;
+
+        if plen == (126 as usize) {
+            if !(await this._ensure(2 as usize)) {
+                return result::Result[option::Option[WsMessage], result::IoError]::Err(result::IoError::UnexpectedEof);
+            }
+            let ext2: vec::Vec[u8] = _take_prefix_vec(this._buf, 2 as usize);
+            let e2s: u8[] = ext2.as_slice();
+            let e2p: *u8 = { #slice_ptr(e2s) };
+            plen = (({ *e2p } as usize) << (8 as u32)) | ({ *(e2p + (1 as usize)) } as usize);
+        } else if plen == (127 as usize) {
+            if !(await this._ensure(8 as usize)) {
+                return result::Result[option::Option[WsMessage], result::IoError]::Err(result::IoError::UnexpectedEof);
+            }
+            let ext8: vec::Vec[u8] = _take_prefix_vec(this._buf, 8 as usize);
+            let e8s: u8[] = ext8.as_slice();
+            let e8p: *u8 = { #slice_ptr(e8s) };
+            var acc: u64 = 0 as u64;
+            var k: usize = 0 as usize;
+            while k < (8 as usize) {
+                acc = (acc << (8 as u32)) | ({ *(e8p + k) } as u64);
+                k = k +% (1 as usize);
+            }
+            plen = acc as usize;
+        }
+        if plen > MAX_BODY_BYTES {
+            return result::Result[option::Option[WsMessage], result::IoError]::Err(result::IoError::InvalidInput);
+        }
+
+        var mask: [u8; 4] = [0u8; 4];
+        if masked {
+            if !(await this._ensure(4 as usize)) {
+                return result::Result[option::Option[WsMessage], result::IoError]::Err(result::IoError::UnexpectedEof);
+            }
+            let m4: vec::Vec[u8] = _take_prefix_vec(this._buf, 4 as usize);
+            let m4s: u8[] = m4.as_slice();
+            let m4p: *u8 = { #slice_ptr(m4s) };
+            mask[0 as usize] = { *m4p };
+            mask[1 as usize] = { *(m4p + (1 as usize)) };
+            mask[2 as usize] = { *(m4p + (2 as usize)) };
+            mask[3 as usize] = { *(m4p + (3 as usize)) };
+        }
+
+        if !(await this._ensure(plen)) {
+            return result::Result[option::Option[WsMessage], result::IoError]::Err(result::IoError::UnexpectedEof);
+        }
+        var payload: vec::Vec[u8] = _take_prefix_vec(this._buf, plen);
+        if masked && plen > (0 as usize) {
+            let ps: u8[] = payload.as_slice();
+            let pp: *u8 = { #slice_ptr(ps) };
+            var i: usize = 0 as usize;
+            while i < plen {
+                let raw_b: u8 = { *(pp + i) };
+                { *(pp + i) = raw_b ^ mask[i & (3 as usize)]; }
+                i = i +% (1 as usize);
+            }
+        }
+
+        if opcode == 1u8 {
+            let t: text::Text = text::from_str(payload.as_byte_view());
+            return result::Result[option::Option[WsMessage], result::IoError]::Ok(
+                option::Option[WsMessage]::Some(WsMessage::Text(t))
+            );
+        }
+        if opcode == 2u8 {
+            return result::Result[option::Option[WsMessage], result::IoError]::Ok(
+                option::Option[WsMessage]::Some(WsMessage::Binary(payload))
+            );
+        }
+        if opcode == 9u8 {
+            return result::Result[option::Option[WsMessage], result::IoError]::Ok(
+                option::Option[WsMessage]::Some(WsMessage::Ping(payload))
+            );
+        }
+        if opcode == 10u8 {
+            return result::Result[option::Option[WsMessage], result::IoError]::Ok(
+                option::Option[WsMessage]::Some(WsMessage::Pong(payload))
+            );
+        }
+        this._closed = true;
+        return result::Result[option::Option[WsMessage], result::IoError]::Ok(
+            option::Option[WsMessage]::Some(WsMessage::Close)
+        );
+    }
+}
+
+// ==========================================================================
+// Composable Router & Middleware (Zero Closures, Zero New Syntax)
+// ==========================================================================
+
+struct _RouteEntry {
+    method: http::Method,
+    pattern: text::Text,
+    kind: u8, // 0 = standard, 1 = SSE, 2 = WebSocket
+    handler: fn(ServerRequest, *u8) -> ServerResponse,
+    sse_handler: fn(take ServerRequest, take SseWriter, *u8) -> future::Future[status::Status],
+    ws_handler: fn(take ServerRequest, take WebSocket, *u8) -> future::Future[status::Status],
+    opaque ctx: *u8,
+}
+
+struct _MiddlewareEntry {
+    mw: fn(ServerRequest, *u8) -> option::Option[ServerResponse],
+    opaque ctx: *u8,
+}
+
+fn _noop_handler(_req: ServerRequest, _ctx: *u8) -> ServerResponse {
+    return ServerResponse::not_found();
+}
+
+async fn _noop_sse(take _req: ServerRequest, take _w: SseWriter, _ctx: *u8) -> status::Status {
+    return status::Status::Ok;
+}
+
+async fn _noop_ws(take _req: ServerRequest, take _ws: WebSocket, _ctx: *u8) -> status::Status {
+    return status::Status::Ok;
+}
+
+fn _split_segments(path: str) -> vec::Vec[text::Text] {
+    var out: vec::Vec[text::Text] = vec::new::[text::Text]();
+    let n: usize = #str_len(path);
+    let p: *u8 = #str_ptr(path);
+    var pos: usize = 0 as usize;
+    while pos < n {
+        while pos < n && { *(p + pos) } == 47u8 { pos = pos +% (1 as usize); }
+        if pos >= n { break; }
+        var end: usize = pos;
+        while end < n && { *(p + end) } != 47u8 { end = end +% (1 as usize); }
+        let seg: str = { #str_from_raw_parts(p + pos, end -% pos) };
+        let _a: status::Status = out.append(text::from_str(seg));
+        pos = end;
+    }
+    return out;
+}
+
+// Match route pattern (`/v1/items/:id`, `/static/*path`) against `path`,
+// populating `params` on success.
+fn _match_pattern(
+    pattern: str,
+    path: str,
+    ref params: string_map::StringMap[text::Text],
+) -> bool {
+    let p_segs: vec::Vec[text::Text] = _split_segments(pattern);
+    let r_segs: vec::Vec[text::Text] = _split_segments(path);
+    let pn: usize = p_segs.count();
+    let rn: usize = r_segs.count();
+    var i: usize = 0 as usize;
+    while i < pn {
+        guard let option::Option::Some(ps) = p_segs.at_ptr(i) else { return false; };
+        let pview: str = { (*ps).view() };
+        let plen: usize = #str_len(pview);
+        if plen > (0 as usize) && { *(#str_ptr(pview)) } == 42u8 { // '*' wildcard
+            let key: str = { #str_from_raw_parts(#str_ptr(pview) + (1 as usize), plen -% (1 as usize)) };
+            var tail: text::Text = text::new();
+            var j: usize = i;
+            while j < rn {
+                if j > i { let _s: status::Status = tail.append("/"); }
+                match r_segs.at_ptr(j) {
+                    option::Option::Some(rs) => { let _a: status::Status = tail.append({ (*rs).view() }); }
+                    option::Option::None => {}
+                }
+                j = j +% (1 as usize);
+            }
+            let _ins: status::Status = params.insert(text::from_str(key), tail);
+            return true;
+        }
+        if i >= rn { return false; }
+        guard let option::Option::Some(rs) = r_segs.at_ptr(i) else { return false; };
+        let rview: str = { (*rs).view() };
+        if plen > (0 as usize) && { *(#str_ptr(pview)) } == 58u8 { // ':param'
+            let key: str = { #str_from_raw_parts(#str_ptr(pview) + (1 as usize), plen -% (1 as usize)) };
+            let _ins: status::Status = params.insert(text::from_str(key), url::decode(rview));
+        } else {
+            if pview != rview { return false; }
+        }
+        i = i +% (1 as usize);
+    }
+    return pn == rn;
+}
+
+struct Router {
+    _routes: vec::Vec[_RouteEntry],
+    _middlewares: vec::Vec[_MiddlewareEntry],
+    _default_headers: vec::Vec[http::Header],
+}
+
+impl Router {
+    fn new() -> Router {
+        return Router {
+            _routes: vec::new::[_RouteEntry](),
+            _middlewares: vec::new::[_MiddlewareEntry](),
+            _default_headers: vec::new::[http::Header](),
+        };
+    }
+
+    fn route(
+        ref this,
+        method: http::Method,
+        pattern: str,
+        handler: fn(ServerRequest, *u8) -> ServerResponse,
+        ctx: *u8 = 0 as *u8,
+    ) -> status::Status {
+        return this._routes.append(_RouteEntry {
+            method: method,
+            pattern: text::from_str(pattern),
+            kind: 0u8,
+            handler: handler,
+            sse_handler: _noop_sse,
+            ws_handler: _noop_ws,
+            ctx: ctx,
+        });
+    }
+
+    fn get(ref this, pattern: str, handler: fn(ServerRequest, *u8) -> ServerResponse, ctx: *u8 = 0 as *u8) -> status::Status {
+        return this.route(http::Method::Get, pattern, handler, ctx: ctx);
+    }
+
+    fn post(ref this, pattern: str, handler: fn(ServerRequest, *u8) -> ServerResponse, ctx: *u8 = 0 as *u8) -> status::Status {
+        return this.route(http::Method::Post, pattern, handler, ctx: ctx);
+    }
+
+    fn put(ref this, pattern: str, handler: fn(ServerRequest, *u8) -> ServerResponse, ctx: *u8 = 0 as *u8) -> status::Status {
+        return this.route(http::Method::Put, pattern, handler, ctx: ctx);
+    }
+
+    fn patch(ref this, pattern: str, handler: fn(ServerRequest, *u8) -> ServerResponse, ctx: *u8 = 0 as *u8) -> status::Status {
+        return this.route(http::Method::Patch, pattern, handler, ctx: ctx);
+    }
+
+    fn delete(ref this, pattern: str, handler: fn(ServerRequest, *u8) -> ServerResponse, ctx: *u8 = 0 as *u8) -> status::Status {
+        return this.route(http::Method::Delete, pattern, handler, ctx: ctx);
+    }
+
+    fn sse(
+        ref this,
+        method: http::Method,
+        pattern: str,
+        handler: fn(take ServerRequest, take SseWriter, *u8) -> future::Future[status::Status],
+        ctx: *u8 = 0 as *u8,
+    ) -> status::Status {
+        return this._routes.append(_RouteEntry {
+            method: method,
+            pattern: text::from_str(pattern),
+            kind: 1u8,
+            handler: _noop_handler,
+            sse_handler: handler,
+            ws_handler: _noop_ws,
+            ctx: ctx,
+        });
+    }
+
+    fn ws(
+        ref this,
+        pattern: str,
+        handler: fn(take ServerRequest, take WebSocket, *u8) -> future::Future[status::Status],
+        ctx: *u8 = 0 as *u8,
+    ) -> status::Status {
+        return this._routes.append(_RouteEntry {
+            method: http::Method::Get,
+            pattern: text::from_str(pattern),
+            kind: 2u8,
+            handler: _noop_handler,
+            sse_handler: _noop_sse,
+            ws_handler: handler,
+            ctx: ctx,
+        });
+    }
+
+    fn use_middleware(
+        ref this,
+        mw: fn(ServerRequest, *u8) -> option::Option[ServerResponse],
+        ctx: *u8 = 0 as *u8,
+    ) -> status::Status {
+        return this._middlewares.append(_MiddlewareEntry { mw: mw, ctx: ctx });
+    }
+
+    fn add_default_header(ref this, name: str, to: str) -> status::Status {
+        return this._default_headers.append(http::Header {
+            name: text::from_str(name),
+            value: text::from_str(to),
+        });
+    }
+
+    fn _apply_default_headers(this, ref resp: ServerResponse) {
+        var i: usize = 0 as usize;
+        while i < this._default_headers.count() {
+            match this._default_headers.at_ptr(i) {
+                option::Option::Some(h) => {
+                    let _s: status::Status = resp.set_header({ (*h).name.view() }, to: { (*h).value.view() });
+                }
+                option::Option::None => {}
+            }
+            i = i +% (1 as usize);
+        }
+    }
+
+    // Dispatch a standard request synchronously (usable both by the HTTP/1.1 engine
+    // and directly in offline unit tests).
+    fn dispatch(this, take req0: ServerRequest) -> ServerResponse {
+        var req: ServerRequest = req0;
+        // Run middleware chain first.
+        var mi: usize = 0 as usize;
+        while mi < this._middlewares.count() {
+            match this._middlewares.at_ptr(mi) {
+                option::Option::Some(me) => {
+                    let f: fn(ServerRequest, *u8) -> option::Option[ServerResponse] = (*me).mw;
+                    match f(req, (*me).ctx) {
+                        option::Option::Some(mut_r) => {
+                            var r: ServerResponse = mut_r;
+                            this._apply_default_headers(r);
+                            return r;
+                        }
+                        option::Option::None => {}
+                    }
+                }
+                option::Option::None => {}
+            }
+            mi = mi +% (1 as usize);
+        }
+
+        var path_matched: bool = false;
+        var ri: usize = 0 as usize;
+        while ri < this._routes.count() {
+            match this._routes.at_ptr(ri) {
+                option::Option::Some(re) => {
+                    var params: string_map::StringMap[text::Text] = string_map::new::[text::Text]();
+                    if _match_pattern({ (*re).pattern.view() }, req.path.view(), params) {
+                        path_matched = true;
+                        if (*re).kind == 0u8 && (*re).method == req.method {
+                            req.params = params;
+                            let h: fn(ServerRequest, *u8) -> ServerResponse = (*re).handler;
+                            var resp: ServerResponse = h(req, (*re).ctx);
+                            this._apply_default_headers(resp);
+                            return resp;
+                        }
+                    }
+                }
+                option::Option::None => {}
+            }
+            ri = ri +% (1 as usize);
+        }
+        var err_r: ServerResponse = if path_matched {
+            ServerResponse::method_not_allowed()
+        } else {
+            ServerResponse::not_found()
+        };
+        this._apply_default_headers(err_r);
+        return err_r;
+    }
+}
+
+// ==========================================================================
+// Async HTTP/1.1 Connection Engine
+// ==========================================================================
+
+fn _find_hdr_end(buf: vec::Vec[u8]) -> option::Option[usize] {
+    let n: usize = buf.count();
+    if n < (4 as usize) { return option::Option[usize]::None; }
+    let s: u8[] = buf.as_slice();
+    let p: *u8 = { #slice_ptr(s) };
+    var i: usize = 0 as usize;
+    while i +% (3 as usize) < n {
+        if { *(p + i) } == 13u8 && { *(p + (i +% (1 as usize))) } == 10u8
+            && { *(p + (i +% (2 as usize))) } == 13u8 && { *(p + (i +% (3 as usize))) } == 10u8 {
+            return option::Option[usize]::Some(i);
+        }
+        i = i +% (1 as usize);
+    }
+    return option::Option[usize]::None;
+}
+
+fn _parse_usize_dec(s: str) -> option::Option[usize] {
+    let t: str = s.trim();
+    let n: usize = #str_len(t);
+    if n == (0 as usize) { return option::Option[usize]::None; }
+    let p: *u8 = #str_ptr(t);
+    var acc: usize = 0 as usize;
+    var i: usize = 0 as usize;
+    while i < n {
+        let b: u8 = { *(p + i) };
+        if b < 48u8 || b > 57u8 { return option::Option[usize]::None; }
+        acc = (acc *% (10 as usize)) +% ((b -% 48u8) as usize);
+        i = i +% (1 as usize);
+    }
+    return option::Option[usize]::Some(acc);
+}
+
+fn _serialize_response(resp: ServerResponse, keep_alive: bool) -> vec::Vec[u8] {
+    let body_len: usize = resp.body.count();
+    let code: i32 = resp.status;
+    let phrase: str = _reason_phrase(code);
+    let conn_hdr: str = if keep_alive { "keep-alive" } else { "close" };
+    var head: text::Text = "HTTP/1.1 ${code} ${phrase}\r\nContent-Length: ${body_len}\r\nConnection: ${conn_hdr}\r\n";
+    var i: usize = 0 as usize;
+    while i < resp.headers.count() {
+        match resp.headers.at_ptr(i) {
+            option::Option::Some(h) => {
+                if !{ (*h).name.equals_ignoring_case("Content-Length") }
+                    && !{ (*h).name.equals_ignoring_case("Connection") } {
+                    let _a: status::Status = head.append({ (*h).name.view() });
+                    let _b: status::Status = head.append(": ");
+                    let _c: status::Status = head.append({ (*h).value.view() });
+                    let _d: status::Status = head.append("\r\n");
+                }
+            }
+            option::Option::None => {}
+        }
+        i = i +% (1 as usize);
+    }
+    let _end: status::Status = head.append("\r\n");
+    var out: vec::Vec[u8] = vec::new::[u8]();
+    let _h: status::Status = out.append_slice({ #slice_from_raw_parts(#str_ptr(head.view()), #str_len(head.view())) });
+    if body_len > (0 as usize) {
+        let _bo: status::Status = out.append_slice(resp.body.as_slice());
+    }
+    return out;
+}
+
+fn _parse_request_head(
+    raw: str,
+    ref out_method: http::Method,
+    ref out_path: text::Text,
+    ref out_query: text::Text,
+    ref out_headers: vec::Vec[http::Header],
+    ref out_keep_alive: bool,
+) -> bool {
+    let n: usize = #str_len(raw);
+    let p: *u8 = #str_ptr(raw);
+    var eol: usize = 0 as usize;
+    while eol < n && { *(p + eol) } != 13u8 && { *(p + eol) } != 10u8 {
+        eol = eol +% (1 as usize);
+    }
+    var sp1: usize = 0 as usize;
+    while sp1 < eol && { *(p + sp1) } != 32u8 { sp1 = sp1 +% (1 as usize); }
+    if sp1 == (0 as usize) || sp1 >= eol { return false; }
+    let m_str: str = { #str_from_raw_parts(p, sp1) };
+    guard let option::Option::Some(m) = http::method_from_str(m_str) else { return false; };
+    out_method = m;
+
+    let target_start: usize = sp1 +% (1 as usize);
+    var sp2: usize = target_start;
+    while sp2 < eol && { *(p + sp2) } != 32u8 { sp2 = sp2 +% (1 as usize); }
+    if sp2 <= target_start { return false; }
+    let target: str = { #str_from_raw_parts(p + target_start, sp2 -% target_start) };
+    let tlen: usize = #str_len(target);
+    let tp: *u8 = #str_ptr(target);
+    var qpos: usize = 0 as usize;
+    while qpos < tlen && { *(tp + qpos) } != 63u8 { qpos = qpos +% (1 as usize); }
+    out_path = text::from_str({ #str_from_raw_parts(tp, qpos) });
+    if qpos < tlen {
+        out_query = text::from_str({ #str_from_raw_parts(tp + (qpos +% (1 as usize)), tlen -% qpos -% (1 as usize)) });
+    } else {
+        out_query = text::new();
+    }
+
+    // Default keep-alive = true for HTTP/1.1, false for HTTP/1.0.
+    out_keep_alive = true;
+    if sp2 +% (1 as usize) < eol {
+        let ver: str = { #str_from_raw_parts(p + (sp2 +% (1 as usize)), eol -% sp2 -% (1 as usize)) };
+        if ver == "HTTP/1.0" { out_keep_alive = false; }
+    }
+
+    var pos: usize = eol;
+    while pos < n {
+        if { *(p + pos) } == 13u8 || { *(p + pos) } == 10u8 {
+            pos = pos +% (1 as usize);
+            continue;
+        }
+        var lend: usize = pos;
+        while lend < n && { *(p + lend) } != 13u8 && { *(p + lend) } != 10u8 {
+            lend = lend +% (1 as usize);
+        }
+        var colon: usize = pos;
+        while colon < lend && { *(p + colon) } != 58u8 { colon = colon +% (1 as usize); }
+        if colon > pos && colon < lend {
+            let hname: str = { #str_from_raw_parts(p + pos, colon -% pos) };
+            let hval: str = { #str_from_raw_parts(p + (colon +% (1 as usize)), lend -% colon -% (1 as usize)) }.trim();
+            if hname.equals_ignoring_case("Connection") {
+                if hval.equals_ignoring_case("close") { out_keep_alive = false; }
+                else if hval.equals_ignoring_case("keep-alive") { out_keep_alive = true; }
+            }
+            let _a: status::Status = out_headers.append(http::Header {
+                name: text::from_str(hname),
+                value: text::from_str(hval),
+            });
+        }
+        pos = lend;
+    }
+    return true;
+}
+
+async fn _handle_connection(take conn0: net::TcpStream, router_ptr: *Router) {
+    var conn: net::TcpStream = conn0;
+    var buf: vec::Vec[u8] = vec::new::[u8]();
+
+    loop {
+        // 1. Read HTTP request headers up to `\r\n\r\n`.
+        var head_end: usize = 0 as usize;
+        var got_head: bool = false;
+        while !got_head {
+            match _find_hdr_end(buf) {
+                option::Option::Some(idx) => {
+                    head_end = idx;
+                    got_head = true;
+                }
+                option::Option::None => {
+                    if buf.count() > MAX_HEADER_BYTES {
+                        let wire_err: vec::Vec[u8] = _serialize_response(ServerResponse::payload_too_large(), false);
+                        let _w: result::Result[usize, result::IoError] = await conn.write_slice_async(wire_err.as_slice());
+                        return;
+                    }
+                    guard let result::Result::Ok(n) = await conn.read_into_async(buf, 4096 as usize) else {
+                        return;
+                    };
+                    if n == (0 as usize) { return; }
+                }
+            }
+        }
+
+        let raw_head: vec::Vec[u8] = _take_prefix_vec(buf, head_end);
+        let _crlf: vec::Vec[u8] = _take_prefix_vec(buf, 4 as usize);
+
+        var method: http::Method = http::Method::Get;
+        var path: text::Text = text::new();
+        var query: text::Text = text::new();
+        var headers: vec::Vec[http::Header] = vec::new::[http::Header]();
+        var keep_alive: bool = true;
+        if !_parse_request_head(raw_head.as_byte_view(), method, path, query, headers, keep_alive) {
+            let wire_err: vec::Vec[u8] = _serialize_response(ServerResponse::bad_request("malformed request"), false);
+            let _w: result::Result[usize, result::IoError] = await conn.write_slice_async(wire_err.as_slice());
+            return;
+        }
+
+        // 2. Read request body if Content-Length is set.
+        var content_len: usize = 0 as usize;
+        var hi: usize = 0 as usize;
+        while hi < headers.count() {
+            match headers.at_ptr(hi) {
+                option::Option::Some(h) => {
+                    if { (*h).name.equals_ignoring_case("Content-Length") } {
+                        match _parse_usize_dec({ (*h).value.view() }) {
+                            option::Option::Some(cl) => { content_len = cl; }
+                            option::Option::None => {}
+                        }
+                    }
+                }
+                option::Option::None => {}
+            }
+            hi = hi +% (1 as usize);
+        }
+        if content_len > MAX_BODY_BYTES {
+            let wire_err: vec::Vec[u8] = _serialize_response(ServerResponse::payload_too_large(), false);
+            let _w: result::Result[usize, result::IoError] = await conn.write_slice_async(wire_err.as_slice());
+            return;
+        }
+        while buf.count() < content_len {
+            guard let result::Result::Ok(n) = await conn.read_into_async(buf, 8192 as usize) else {
+                return;
+            };
+            if n == (0 as usize) { return; }
+        }
+        let body: vec::Vec[u8] = if content_len > (0 as usize) {
+            _take_prefix_vec(buf, content_len)
+        } else {
+            vec::new::[u8]()
+        };
+
+        var req: ServerRequest = ServerRequest {
+            method: method,
+            path: path,
+            query: query,
+            headers: headers,
+            body: body,
+            params: string_map::new::[text::Text](),
+        };
+
+        // 3. Check if an SSE or WebSocket route matches (after running middleware).
+        var special_kind: u8 = 0u8;
+        var special_idx: usize = 0 as usize;
+        var special_params: string_map::StringMap[text::Text] = string_map::new::[text::Text]();
+        var ri: usize = 0 as usize;
+        while ri < (*router_ptr)._routes.count() {
+            match (*router_ptr)._routes.at_ptr(ri) {
+                option::Option::Some(re) => {
+                    if (*re).kind != 0u8 && (*re).method == req.method {
+                        var cand: string_map::StringMap[text::Text] = string_map::new::[text::Text]();
+                        if _match_pattern({ (*re).pattern.view() }, req.path.view(), cand) {
+                            special_kind = (*re).kind;
+                            special_idx = ri;
+                            special_params = cand;
+                            break;
+                        }
+                    }
+                }
+                option::Option::None => {}
+            }
+            ri = ri +% (1 as usize);
+        }
+
+        if special_kind == 1u8 {
+            // SSE streaming route: flush HTTP/1.1 chunked SSE headers and hand off socket.
+            req.params = special_params;
+            let sse_head: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let sl: u8[] = { #slice_from_raw_parts(#str_ptr(sse_head), #str_len(sse_head)) };
+            guard let result::Result::Ok(_wh) = await conn.write_slice_async(sl) else { return; };
+            var writer: SseWriter = SseWriter { _stream: conn, _finished: false };
+            match (*router_ptr)._routes.at_ptr(special_idx) {
+                option::Option::Some(re) => {
+                    let h: fn(take ServerRequest, take SseWriter, *u8) -> future::Future[status::Status] = (*re).sse_handler;
+                    let _s: status::Status = await h(req, writer, (*re).ctx);
+                }
+                option::Option::None => {}
+            }
+            return;
+        }
+
+        if special_kind == 2u8 {
+            // RFC 6455 WebSocket upgrade route.
+            req.params = special_params;
+            guard let option::Option::Some(ws_key) = req.header("Sec-WebSocket-Key") else {
+                let wire_err: vec::Vec[u8] = _serialize_response(ServerResponse::bad_request("missing Sec-WebSocket-Key"), false);
+                let _w: result::Result[usize, result::IoError] = await conn.write_slice_async(wire_err.as_slice());
+                return;
+            };
+            let accept: text::Text = websocket_accept_key(ws_key.view());
+            let ws_head: text::Text = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n";
+            let sl: u8[] = { #slice_from_raw_parts(#str_ptr(ws_head.view()), #str_len(ws_head.view())) };
+            guard let result::Result::Ok(_wh) = await conn.write_slice_async(sl) else { return; };
+            let ws: WebSocket = WebSocket { _stream: conn, _buf: buf, _closed: false };
+            match (*router_ptr)._routes.at_ptr(special_idx) {
+                option::Option::Some(re) => {
+                    let h: fn(take ServerRequest, take WebSocket, *u8) -> future::Future[status::Status] = (*re).ws_handler;
+                    let _s: status::Status = await h(req, ws, (*re).ctx);
+                }
+                option::Option::None => {}
+            }
+            return;
+        }
+
+        // 4. Standard request/response dispatch (supports HTTP/1.1 keep-alive!).
+        let resp: ServerResponse = (*router_ptr).dispatch(req);
+        let wire: vec::Vec[u8] = _serialize_response(resp, keep_alive);
+        guard let result::Result::Ok(_wr) = await conn.write_slice_async(wire.as_slice()) else {
+            return;
+        };
+        if !keep_alive { return; }
+    }
+}
+
+async fn _await_shutdown(take s: wake::WakeSignal) -> bool {
+    await s.wait();
+    return true;
+}
+
+// Drive an async HTTP/1.1 + SSE + WebSocket server on `listener` until `shutdown`
+// is signalled via `shutdown.wake()` (zero polling via `future::select2` + `WakeSignal`).
+async fn serve_listener(
+    take listener0: net::TcpListener,
+    router: *Router,
+    take shutdown: wake::WakeSignal,
+) {
+    var listener: net::TcpListener = listener0;
+    loop {
+        let ev: future::Either[result::Result[net::TcpStream, result::IoError], bool] =
+            await future::select2::[result::Result[net::TcpStream, result::IoError], bool](
+                listener.accept_stream_async(),
+                _await_shutdown(shutdown.clone()),
+            );
+        match ev {
+            future::Either::First(res) => {
+                match res {
+                    result::Result::Ok(conn) => {
+                        executor::spawn_local(_handle_connection(conn, router));
+                    }
+                    result::Result::Err(_) => { break; }
+                }
+            }
+            future::Either::Second(_) => {
+                break;
+            }
+        }
+    }
+}
+
+// Convenience wrapper: bind `host:port` and serve until `shutdown` is notified.
+async fn serve(
+    take host: text::Text,
+    port: u16,
+    router: *Router,
+    take shutdown: wake::WakeSignal,
+) -> result::Result[bool, result::IoError] {
+    guard let result::Result::Ok(listener) = net::TcpListener::bind(host.view(), port)
+        else result::Result::Err(e) {
+        return result::Result[bool, result::IoError]::Err(e);
+    };
+    await serve_listener(listener, router, shutdown);
+    return result::Result[bool, result::IoError]::Ok(true);
+}
+
+// ==========================================================================
+// Offline Unit & Loopback Integration Tests
+// ==========================================================================
+
+struct _EchoItem {
+    id: text::Text,
+    tag: text::Text,
+    count: i64,
+}
+impl _EchoItem: codec::Encode {}
+impl _EchoItem: codec::Decode {}
+
+fn _test_auth_mw(req: ServerRequest, _ctx: *u8) -> option::Option[ServerResponse] {
+    if req.path.has_prefix("/private") {
+        match req.header("Authorization") {
+            option::Option::Some(tok) => {
+                if tok.equals("Bearer secret") { return option::Option[ServerResponse]::None; }
+            }
+            option::Option::None => {}
+        }
+        return option::Option[ServerResponse]::Some(ServerResponse::unauthorized("missing token"));
+    }
+    return option::Option[ServerResponse]::None;
+}
+
+fn _test_get_item(req: ServerRequest, _ctx: *u8) -> ServerResponse {
+    let id: text::Text = match req.param("id") {
+        option::Option::Some(v) => v,
+        option::Option::None => text::from_str("none"),
+    };
+    let tag: text::Text = match req.query_param("tag") {
+        option::Option::Some(v) => v,
+        option::Option::None => text::from_str("default"),
+    };
+    return ServerResponse::json::[_EchoItem](_EchoItem {
+        id: id,
+        tag: tag,
+        count: 7 as i64,
+    });
+}
+
+fn _test_private_ok(_req: ServerRequest, _ctx: *u8) -> ServerResponse {
+    return ServerResponse::ok("secret-ok");
+}
+
+async fn _test_sse_handler(take _req: ServerRequest, take w0: SseWriter, _ctx: *u8) -> status::Status {
+    var w: SseWriter = w0;
+    let _a: status::Status = await w.send_event("tick", "one", id: "1");
+    let _b: status::Status = await w.send_event("tick", "two", id: "2");
+    return await w.finish();
+}
+
+async fn _test_ws_echo(take _req: ServerRequest, take ws0: WebSocket, _ctx: *u8) -> status::Status {
+    var ws: WebSocket = ws0;
+    match await ws.recv() {
+        result::Result::Ok(opt) => {
+            match opt {
+                option::Option::Some(msg) => {
+                    match msg {
+                        WsMessage::Text(t) => {
+                            let reply: text::Text = "echo:${t}";
+                            let _s: status::Status = await ws.send_text(reply.view());
+                        }
+                        _ => {}
+                    }
+                }
+                option::Option::None => {}
+            }
+        }
+        result::Result::Err(_) => {}
+    }
+    return await ws.close();
+}
+
+#[test]
+fn websocket_accept_key_matches_rfc_6455_vector() {
+    // Official RFC 6455 §1.3 test vector.
+    let accept: text::Text = websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    assert accept.equals("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+}
+
+#[test]
+async fn http_server_routes_json_middleware_sse_websocket_and_graceful_shutdown() {
+    var router: Router = Router::new();
+    let _mw: status::Status = router.use_middleware(_test_auth_mw);
+    let _dh: status::Status = router.add_default_header("X-Powered-By", to: "C+");
+    let _r1: status::Status = router.get("/v1/items/:id", _test_get_item);
+    let _r2: status::Status = router.get("/private/data", _test_private_ok);
+    let _r3: status::Status = router.sse(http::Method::Get, "/events", _test_sse_handler);
+    let _r4: status::Status = router.ws("/ws", _test_ws_echo);
+
+    guard let result::Result::Ok(listener) = net::TcpListener::bind("127.0.0.1", 0 as u16) else {
+        assert false;
+        return;
+    };
+    let port: u16 = listener.local_port();
+    guard let option::Option::Some(shutdown) = wake::new() else {
+        assert false;
+        return;
+    };
+    var srv_tasks: executor::TaskSet[bool] = executor::TaskSet[bool]::new();
+    let _sp: status::Status = srv_tasks.push(_run_srv_wrapper(listener, #addr_of(router), shutdown.clone()));
+
+    // 1. Typed JSON route with path param + query param + default header.
+    let url1: text::Text = "http://127.0.0.1:${port}/v1/items/abc42?tag=fast";
+    let req1: http::Request = http::Request::new(url1.view());
+    guard let result::Result::Ok(st1) = await http::open_stream(req1) else {
+        assert false;
+        return;
+    };
+    guard let result::Result::Ok(resp1) = await st1.collect() else {
+        assert false;
+        return;
+    };
+    assert resp1.status == 200;
+    match resp1.header("X-Powered-By") {
+        option::Option::Some(v) => { assert v.equals("C+"); }
+        option::Option::None => { assert false; }
+    }
+    guard let result::Result::Ok(item) = resp1.decode_json::[_EchoItem]() else {
+        assert false;
+        return;
+    };
+    assert item.id.equals("abc42");
+    assert item.tag.equals("fast");
+    assert item.count == (7 as i64);
+
+    // 2. Middleware blocks unauthorized `/private/data` with 401, allows with Bearer token.
+    let url2: text::Text = "http://127.0.0.1:${port}/private/data";
+    let req2a: http::Request = http::Request::new(url2.view());
+    guard let result::Result::Ok(st2a) = await http::open_stream(req2a) else {
+        assert false;
+        return;
+    };
+    guard let result::Result::Ok(resp2a) = await st2a.collect() else {
+        assert false;
+        return;
+    };
+    assert resp2a.status == 401;
+
+    var req2b: http::Request = http::Request::new(url2.view());
+    let _ah: status::Status = req2b.set_header("Authorization", to: "Bearer secret");
+    guard let result::Result::Ok(st2b) = await http::open_stream(req2b) else {
+        assert false;
+        return;
+    };
+    guard let result::Result::Ok(resp2b) = await st2b.collect() else {
+        assert false;
+        return;
+    };
+    assert resp2b.status == 200;
+    assert resp2b.body_text().equals("secret-ok");
+
+    // 3. Live SSE streaming over HTTP/1.1 chunked encoding via `http/sse::SseStream`.
+    let url3: text::Text = "http://127.0.0.1:${port}/events";
+    let req3: http::Request = http::Request::new(url3.view());
+    guard let result::Result::Ok(st3) = await http::open_stream(req3) else {
+        assert false;
+        return;
+    };
+    var sstream: sse::SseStream = sse::SseStream::from(st3);
+    guard let result::Result::Ok(opt_e1) = await sstream.next_event() else { assert false; return; };
+    guard let option::Option::Some(e1) = opt_e1 else { assert false; return; };
+    assert e1.event.equals("tick") && e1.data.equals("one");
+    guard let result::Result::Ok(opt_e2) = await sstream.next_event() else { assert false; return; };
+    guard let option::Option::Some(e2) = opt_e2 else { assert false; return; };
+    assert e2.event.equals("tick") && e2.data.equals("two");
+    guard let result::Result::Ok(opt_e3) = await sstream.next_event() else { assert false; return; };
+    match opt_e3 {
+        option::Option::Some(_) => { assert false; }
+        option::Option::None => {}
+    }
+
+    // 4. Live RFC 6455 WebSocket upgrade + masked client frame + server text echo.
+    guard let result::Result::Ok(ws_c0) = await net::TcpStream::connect_async("127.0.0.1".to_text(), port) else {
+        assert false;
+        return;
+    };
+    var ws_c: net::TcpStream = ws_c0;
+    let upgrade_req: str = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let _uw: result::Result[usize, result::IoError] = await ws_c.write_slice_async({ #slice_from_raw_parts(#str_ptr(upgrade_req), #str_len(upgrade_req)) });
+    var up_resp: vec::Vec[u8] = vec::new::[u8]();
+    let _ur: result::Result[usize, result::IoError] = await ws_c.read_into_async(up_resp, 1024 as usize);
+    assert up_resp.as_byte_view().contains("101 Switching Protocols");
+    assert up_resp.as_byte_view().contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    // Send masked client text frame "hi" (mask [0x11, 0x22, 0x33, 0x44]).
+    var cframe: vec::Vec[u8] = vec::new::[u8]();
+    let _f0: status::Status = cframe.append(0x81u8); // FIN + Text
+    let _f1: status::Status = cframe.append(0x82u8); // MASK + len 2
+    let _f2: status::Status = cframe.append(0x11u8);
+    let _f3: status::Status = cframe.append(0x22u8);
+    let _f4: status::Status = cframe.append(0x33u8);
+    let _f5: status::Status = cframe.append(0x44u8);
+    let _f6: status::Status = cframe.append(104u8 ^ 0x11u8); // 'h'
+    let _f7: status::Status = cframe.append(105u8 ^ 0x22u8); // 'i'
+    let _fw: result::Result[usize, result::IoError] = await ws_c.write_slice_async(cframe.as_slice());
+
+    var ws_reply: vec::Vec[u8] = vec::new::[u8]();
+    let _wr: result::Result[usize, result::IoError] = await ws_c.read_into_async(ws_reply, 64 as usize);
+    // Server unmasked text frame: [0x81, 0x07, 'e','c','h','o',':','h','i']
+    assert ws_reply.count() >= (9 as usize);
+    assert ws_reply.as_byte_view().contains("echo:hi");
+
+    // 5. Graceful shutdown via WakeSignal (instant wakeup, zero sleep).
+    shutdown.wake();
+    let _done: option::Option[bool] = await srv_tasks.next();
+}
+
+async fn _run_srv_wrapper(take l: net::TcpListener, r: *Router, take s: wake::WakeSignal) -> bool {
+    await serve_listener(l, r, s);
+    return true;
+}

@@ -20,6 +20,7 @@
 //! warnings (D9), never silently dropped.
 
 use crate::fetch::{Checkout, FetchError};
+use crate::lockfile::{self, LockPackage, Lockfile, LockfileError};
 use crate::manifest::{is_valid_dep_name, Manifest, ManifestError, MANIFEST_NAME};
 use crate::maven::{self, MavenError};
 
@@ -79,6 +80,19 @@ pub enum VendorError {
         package_dir: PathBuf,
         resolved: PathBuf,
     },
+    Lockfile(LockfileError),
+    /// `--locked` (or `cpc pm verify`) found a remote dependency with no entry in `Cplus.lock`.
+    LockMissing {
+        name: String,
+        source: String,
+    },
+    /// A materialized or fetched remote package disagreed with `Cplus.lock`.
+    LockMismatch {
+        name: String,
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
 }
 
 /// Where a package landed.
@@ -130,6 +144,11 @@ pub(crate) struct Pending {
     pub(crate) sibling_root: String,
     /// Who asked for this pin — for the D9 conflict warning.
     pub(crate) declared_by: String,
+    /// True when resolved from a third-party remote tree URL (or transitively from one).
+    /// Pure toolchain (`*`) packages have `is_remote = false` and do not require `Cplus.lock`.
+    pub(crate) is_remote: bool,
+    /// Canonical source spec recorded in `Cplus.lock`.
+    pub(crate) lock_source: String,
 }
 
 /// Where to install to and fetch from.
@@ -147,6 +166,9 @@ pub struct InstallOptions {
     pub toolchain: Option<ToolchainContext>,
     /// Install into `<project>/vendor/` instead of the store (D16).
     pub local: bool,
+    /// Refuse to modify `Cplus.lock`; fail if any remote dependency is missing
+    /// from `Cplus.lock` or disagrees on commit / tree SHA-256.
+    pub locked: bool,
     /// Local Maven repo override. Default: `<store root>/m2`.
     pub m2_root: Option<PathBuf>,
     /// Remote Maven repos, in order. Default: Google's Maven then Central.
@@ -277,6 +299,12 @@ pub fn install(
         queue.push_back(root_pending(name, value, ctx)?);
     }
 
+    let mut lockfile = Lockfile::load_if_exists(project_dir)
+        .map_err(VendorError::Lockfile)?
+        .unwrap_or_default();
+    let mut lockfile_dirty = false;
+    let mut saw_remote = false;
+
     // First seen wins; later different pins are reported, not resolved (D9).
     let mut winners: HashMap<String, Pending> = HashMap::new();
 
@@ -396,7 +424,8 @@ pub fn install(
             _ => None,
         };
 
-        let sub_manifest = if let Some(m) = present {
+        let (sub_manifest, resolved_sha) = if let Some(m) = present {
+            let stamp_sha = read_stamp(&dest).and_then(|(_, s)| s).unwrap_or_default();
             report.packages.push(Resolved {
                 name: dep.name.clone(),
                 repo: dep.repo.clone(),
@@ -404,7 +433,7 @@ pub fn install(
                 fresh: false,
                 location,
             });
-            m
+            (m, stamp_sha)
         } else {
             let repo_url = options
                 .repo_url_override
@@ -446,8 +475,77 @@ pub fn install(
                 fresh: true,
                 location,
             });
-            Manifest::load_dir(&dest).map_err(VendorError::Manifest)?
+            (Manifest::load_dir(&dest).map_err(VendorError::Manifest)?, sha)
         };
+
+        // Track 4.2 (Cplus.lock integrity verification / recording for remote URLs):
+        // Pure toolchain (`*`) dependencies have `dep.is_remote == false` and
+        // never create or require a lockfile.
+        if dep.is_remote {
+            saw_remote = true;
+            let was_fresh = report.packages.last().map(|r| r.fresh).unwrap_or(false);
+            let tree = lockfile::hash_package_tree(&dest).map_err(|source| VendorError::Io {
+                path: dest.clone(),
+                source,
+            })?;
+            if let Some(locked) = lockfile.find(&dep.name).cloned() {
+                if locked.source != dep.lock_source {
+                    if options.locked {
+                        return Err(VendorError::LockMismatch {
+                            name: dep.name.clone(),
+                            field: "source",
+                            expected: locked.source,
+                            actual: dep.lock_source.clone(),
+                        });
+                    }
+                    // Unlocked install with an intentionally updated pin in Cplus.toml:
+                    // advance the lockfile entry to the newly pinned source.
+                    lockfile.upsert(LockPackage {
+                        name: dep.name.clone(),
+                        source: dep.lock_source.clone(),
+                        commit: resolved_sha,
+                        tree,
+                    });
+                    lockfile_dirty = true;
+                } else {
+                    // Same source: always verify commit on fresh fetch or --locked,
+                    // and verify tree digest on fresh fetch or --locked.
+                    if (was_fresh || options.locked)
+                        && !resolved_sha.is_empty()
+                        && !locked.commit.is_empty()
+                        && locked.commit != resolved_sha
+                    {
+                        return Err(VendorError::LockMismatch {
+                            name: dep.name.clone(),
+                            field: "commit",
+                            expected: locked.commit,
+                            actual: resolved_sha,
+                        });
+                    }
+                    if (was_fresh || options.locked) && locked.tree != tree {
+                        return Err(VendorError::LockMismatch {
+                            name: dep.name.clone(),
+                            field: "tree",
+                            expected: locked.tree,
+                            actual: tree,
+                        });
+                    }
+                }
+            } else if options.locked {
+                return Err(VendorError::LockMissing {
+                    name: dep.name.clone(),
+                    source: dep.lock_source.clone(),
+                });
+            } else {
+                lockfile.upsert(LockPackage {
+                    name: dep.name.clone(),
+                    source: dep.lock_source.clone(),
+                    commit: resolved_sha,
+                    tree,
+                });
+                lockfile_dirty = true;
+            }
+        }
 
         winners.insert(dep.name.clone(), dep.clone());
         collect_maven(&dep.name, &sub_manifest.maven, &mut report.warnings);
@@ -460,10 +558,165 @@ pub fn install(
         }
     }
 
+    if saw_remote && lockfile_dirty {
+        lockfile
+            .save(project_dir)
+            .map_err(VendorError::Lockfile)?;
+    }
+
     report.packages.sort_by(|a, b| a.name.cmp(&b.name));
     drop(collect_maven);
     install_maven(&maven_roots, options, &mut report)?;
     Ok(report)
+}
+
+/// Locate an already-materialized package on disk without touching the network:
+/// `<project>/vendor/<name>` → sibling `<project>/../<name>` → store tier.
+pub fn locate_materialized(
+    project_dir: &Path,
+    name: &str,
+    options: &InstallOptions,
+) -> Option<PathBuf> {
+    let local = vendor_dir(project_dir).join(name);
+    if local.join(MANIFEST_NAME).is_file() {
+        return Some(local);
+    }
+    if let Some(parent) = project_dir.parent() {
+        let sib = parent.join(name);
+        if sib.join(MANIFEST_NAME).is_file() {
+            return Some(sib);
+        }
+    }
+    if let (Some(root), Some(tc)) = (options.resolved_store_root(), options.toolchain.as_ref()) {
+        let store_pkg = Store::new(root, &tc.version).vendor_dir().join(name);
+        if store_pkg.join(MANIFEST_NAME).is_file() {
+            return Some(store_pkg);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifyReport {
+    pub verified: Vec<String>,
+}
+
+/// Offline integrity check (`cpc pm verify`): confirms every locked remote
+/// dependency is present on disk and matches its `Cplus.lock` commit and
+/// canonical tree SHA-256 without touching the network.
+pub fn verify(
+    project_dir: &Path,
+    options: &InstallOptions,
+) -> Result<VerifyReport, VendorError> {
+    let manifest = Manifest::load_dir(project_dir).map_err(VendorError::Manifest)?;
+    let lockfile = Lockfile::load_if_exists(project_dir).map_err(VendorError::Lockfile)?;
+
+    // Collect every pinned remote dependency declared in the root manifest.
+    let mut remote_roots: Vec<(String, String)> = Vec::new();
+    for (name, spec) in &manifest.deps {
+        if matches!(DepSpec::parse(spec), Ok(DepSpec::Pinned(_))) {
+            remote_roots.push((name.clone(), spec.clone()));
+        }
+    }
+
+    let Some(lf) = lockfile else {
+        if let Some((name, source)) = remote_roots.first() {
+            return Err(VendorError::LockMissing {
+                name: name.clone(),
+                source: source.clone(),
+            });
+        }
+        return Ok(VerifyReport::default());
+    };
+
+    // Every remote root dependency must be locked.
+    for (name, source) in &remote_roots {
+        if lf.find(name).is_none() {
+            return Err(VendorError::LockMissing {
+                name: name.clone(),
+                source: source.clone(),
+            });
+        }
+    }
+
+    let mut report = VerifyReport::default();
+    for entry in &lf.packages {
+        let dir = locate_materialized(project_dir, &entry.name, options).ok_or_else(|| {
+            VendorError::NotInstalled {
+                name: entry.name.clone(),
+            }
+        })?;
+        if let Some((_, Some(sha))) = read_stamp(&dir) {
+            if !entry.commit.is_empty() && sha != entry.commit {
+                return Err(VendorError::LockMismatch {
+                    name: entry.name.clone(),
+                    field: "commit",
+                    expected: entry.commit.clone(),
+                    actual: sha,
+                });
+            }
+        }
+        let actual_tree = lockfile::hash_package_tree(&dir).map_err(|source| VendorError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        if actual_tree != entry.tree {
+            return Err(VendorError::LockMismatch {
+                name: entry.name.clone(),
+                field: "tree",
+                expected: entry.tree.clone(),
+                actual: actual_tree,
+            });
+        }
+        report.verified.push(entry.name.clone());
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SbomPackage {
+    pub name: String,
+    pub version: String,
+    pub license: Option<String>,
+    pub source: String,
+    pub commit: Option<String>,
+}
+
+/// Gather a flat SBOM of materialized dependencies for `cpc pm manifest`.
+pub fn collect_sbom(project_dir: &Path, options: &InstallOptions) -> Vec<SbomPackage> {
+    let Ok(root) = Manifest::load_dir(project_dir) else {
+        return Vec::new();
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut queue: VecDeque<(String, String)> = root
+        .deps
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut out = Vec::new();
+
+    while let Some((name, spec)) = queue.pop_front() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(dir) = locate_materialized(project_dir, &name, options) {
+            if let Ok(sub) = Manifest::load(&dir.join(MANIFEST_NAME)) {
+                let commit = read_stamp(&dir).and_then(|(_, s)| s);
+                out.push(SbomPackage {
+                    name: sub.name.clone(),
+                    version: sub.version.clone(),
+                    license: sub.license.clone(),
+                    source: spec,
+                    commit,
+                });
+                for (cn, cs) in sub.deps {
+                    queue.push_back((cn, cs));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 /// Resolve the collected `[android.maven]` coordinates and materialize the
@@ -610,6 +863,8 @@ pub(crate) fn root_pending(
             sibling_root: p.sibling_root(),
             subpath: p.subpath,
             declared_by: "the root manifest".to_string(),
+            is_remote: true,
+            lock_source: value.to_string(),
         }),
         DepSpec::Sibling { version } => match ctx {
             Some(ctx) => {
@@ -625,6 +880,8 @@ pub(crate) fn root_pending(
                     subpath: join_names(&ctx.package_root, name),
                     sibling_root: ctx.package_root.clone(),
                     declared_by: "the root manifest".to_string(),
+                    is_remote: false,
+                    lock_source: value.to_string(),
                 })
             }
             None => Err(VendorError::RootSiblingDependency {
@@ -643,16 +900,25 @@ fn transitive_pending(name: &str, value: &str, parent: &Pending) -> Result<Pendi
         name: name.to_string(),
         source,
     })? {
-        DepSpec::Sibling { .. } => Ok(Pending {
-            name: name.to_string(),
-            repo: parent.repo.clone(),
-            repo_url: parent.repo_url.clone(),
-            tag: parent.tag.clone(),
-            version: parent.version.clone(),
-            subpath: join_names(&parent.sibling_root, name),
-            sibling_root: parent.sibling_root.clone(),
-            declared_by,
-        }),
+        DepSpec::Sibling { .. } => {
+            let subpath = join_names(&parent.sibling_root, name);
+            let lock_source = format!(
+                "https://{}/tree/{}/{}@{}",
+                parent.repo, parent.tag, subpath, parent.version
+            );
+            Ok(Pending {
+                name: name.to_string(),
+                repo: parent.repo.clone(),
+                repo_url: parent.repo_url.clone(),
+                tag: parent.tag.clone(),
+                version: parent.version.clone(),
+                subpath,
+                sibling_root: parent.sibling_root.clone(),
+                declared_by,
+                is_remote: parent.is_remote,
+                lock_source,
+            })
+        }
         DepSpec::Pinned(p) => Ok(Pending {
             name: name.to_string(),
             repo: p.repo.clone(),
@@ -662,6 +928,8 @@ fn transitive_pending(name: &str, value: &str, parent: &Pending) -> Result<Pendi
             sibling_root: p.sibling_root(),
             subpath: p.subpath,
             declared_by,
+            is_remote: true,
+            lock_source: value.to_string(),
         }),
     }
 }
@@ -922,6 +1190,20 @@ impl fmt::Display for VendorError {
                 f,
                 "invalid package name `{name}`: a package name must be a lowercase identifier ([a-z][a-z0-9_]*)"
             ),
+            VendorError::Lockfile(source) => source.fmt(f),
+            VendorError::LockMissing { name, source } => write!(
+                f,
+                "lockfile `Cplus.lock` is missing remote dependency `{name}` ({source}); run `cpc pm install` without `--locked` to record its integrity pin"
+            ),
+            VendorError::LockMismatch {
+                name,
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "integrity check failed for `{name}` ({field} mismatch): Cplus.lock expected `{expected}`, got `{actual}`"
+            ),
         }
     }
 }
@@ -992,6 +1274,7 @@ mod tests {
             repo_url_override: Some(repo.to_string_lossy().into_owned()),
             toolchain: Some(ctx()),
             local: false,
+            locked: false,
             m2_root: None,
             maven_repos: None,
             maven_offline: false,
@@ -1090,7 +1373,8 @@ mod tests {
         let store = TempDir::new().unwrap();
         let options = InstallOptions {
             store_root: Some(store.path().to_path_buf()),
-            local: true, // isolate the bare-dep error from NoToolchainContext
+            local: true,
+            locked: false, // isolate the bare-dep error from NoToolchainContext
             ..InstallOptions::default()
         };
         let error = install(project.path(), &options).unwrap_err();

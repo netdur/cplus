@@ -109,6 +109,15 @@ pub fn parse_atomic_intrinsic(name: &str) -> Option<AtomicSpec> {
         _ => return None,
     };
 
+    // LLVM LangRef / Verifier forbids release/acq_rel on `load atomic` and
+    // acquire/acq_rel on `store atomic`. Reject invalid combinations here so
+    // sema reports a clean error instead of emitting invalid LLVM IR.
+    match (op, llvm_ordering) {
+        (AtomicOp::Load, "release" | "acq_rel") => return None,
+        (AtomicOp::Store, "acquire" | "acq_rel") => return None,
+        _ => {}
+    }
+
     Some(AtomicSpec {
         op,
         ty,
@@ -242,6 +251,11 @@ mod tests {
         assert!(parse_atomic_intrinsic("__cplus_atomic_load_i128_seqcst").is_none()); // bad ty
         assert!(parse_atomic_intrinsic("__cplus_atomic_load_i32_strong").is_none()); // bad ord
         assert!(parse_atomic_intrinsic("__cplus_atomic_bogus_i32_seqcst").is_none());
+        // LLVM forbids release/acq_rel on loads and acquire/acq_rel on stores.
+        assert!(parse_atomic_intrinsic("__cplus_atomic_load_i32_release").is_none());
+        assert!(parse_atomic_intrinsic("__cplus_atomic_load_i64_acqrel").is_none());
+        assert!(parse_atomic_intrinsic("__cplus_atomic_store_i32_acquire").is_none());
+        assert!(parse_atomic_intrinsic("__cplus_atomic_store_u64_acqrel").is_none());
     }
 
     #[test]

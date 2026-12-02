@@ -701,15 +701,28 @@ fn emit_spawn_tramp(out: &mut String, o_ty: &Ty, types: &TypeTable, fn_attrs: &s
     // it after the worker fn returned, but a dangling TLS pointer is a trap
     // for any future thread-exit hook.
     out.push_str("  call void @__cplus_cancel_set_slot(ptr null)\n");
+    // Atomically claim any attached async wake handle at ctx+56 (cancel+40
+    // reserved slot) and mark the slot DONE (1) before dropping the worker's
+    // refcount, then invoke its wake callback AFTER `is_finished()` is true.
+    out.push_str("  %wake_slot = getelementptr i8, ptr %arg, i64 56\n");
+    out.push_str("  %wake_raw = atomicrmw xchg ptr %wake_slot, i64 1 acq_rel\n");
     // Atomic refcount decrement. AcqRel: release pairs with prior result
     // store; acquire on the decrement-from-1 path ensures the freeing
     // thread sees the parent's last writes (if any) before deallocation.
     // Prev == 1 means worker was the last reference; free the ctx.
     out.push_str("  %prev = atomicrmw sub ptr %arg, i64 1 acq_rel\n");
     out.push_str("  %was_last = icmp eq i64 %prev, 1\n");
-    out.push_str("  br i1 %was_last, label %free_bb, label %ret_bb\n");
+    out.push_str("  br i1 %was_last, label %free_bb, label %wake_check_bb\n");
     out.push_str("free_bb:\n");
     out.push_str("  call void @free(ptr %arg)\n");
+    out.push_str("  br label %wake_check_bb\n");
+    out.push_str("wake_check_bb:\n");
+    out.push_str("  %has_wake = icmp ugt i64 %wake_raw, 1\n");
+    out.push_str("  br i1 %has_wake, label %wake_call_bb, label %ret_bb\n");
+    out.push_str("wake_call_bb:\n");
+    out.push_str("  %wake_ctrl = inttoptr i64 %wake_raw to ptr\n");
+    out.push_str("  %wake_fn = load ptr, ptr %wake_ctrl, align 8\n");
+    out.push_str("  call void %wake_fn(ptr %wake_ctrl)\n");
     out.push_str("  br label %ret_bb\n");
     out.push_str("ret_bb:\n");
     out.push_str("  ret ptr null\n");
@@ -814,12 +827,23 @@ fn emit_spawn_with_tramp(
     }
     // Clear the cancel slot (mirror of emit_spawn_tramp).
     out.push_str("  call void @__cplus_cancel_set_slot(ptr null)\n");
+    // Claim any attached async wake handle at ctx+56 before refcount dec.
+    out.push_str("  %wake_slot = getelementptr i8, ptr %arg, i64 56\n");
+    out.push_str("  %wake_raw = atomicrmw xchg ptr %wake_slot, i64 1 acq_rel\n");
     // Refcount dec + maybe-free, same shape as emit_spawn_tramp.
     out.push_str("  %prev = atomicrmw sub ptr %arg, i64 1 acq_rel\n");
     out.push_str("  %was_last = icmp eq i64 %prev, 1\n");
-    out.push_str("  br i1 %was_last, label %free_bb, label %ret_bb\n");
+    out.push_str("  br i1 %was_last, label %free_bb, label %wake_check_bb\n");
     out.push_str("free_bb:\n");
     out.push_str("  call void @free(ptr %arg)\n");
+    out.push_str("  br label %wake_check_bb\n");
+    out.push_str("wake_check_bb:\n");
+    out.push_str("  %has_wake = icmp ugt i64 %wake_raw, 1\n");
+    out.push_str("  br i1 %has_wake, label %wake_call_bb, label %ret_bb\n");
+    out.push_str("wake_call_bb:\n");
+    out.push_str("  %wake_ctrl = inttoptr i64 %wake_raw to ptr\n");
+    out.push_str("  %wake_fn = load ptr, ptr %wake_ctrl, align 8\n");
+    out.push_str("  call void %wake_fn(ptr %wake_ctrl)\n");
     out.push_str("  br label %ret_bb\n");
     out.push_str("ret_bb:\n");
     out.push_str("  ret ptr null\n");
@@ -5999,6 +6023,145 @@ fn write_preamble(out: &mut String, fn_attrs: &str) {
          ret i32 %r\n\
          }}\n"
     ));
+    // Thread-local size-classed coroutine frame recycling pool (Boost.Capy-style).
+    // Preserves 16-byte frame alignment (16-byte header: [owner_tls, bucket_idx]),
+    // caches up to 64 frames per power-of-two bucket (64..4096 B) with zero locks,
+    // falls back to `free` on cross-thread destruction or oversized frames, and
+    // bypasses pooling under ASan so sanitizer UAF checks stay exact.
+    if fn_attrs.contains("sanitize_address") {
+        out.push_str(&format!(
+            "define {linkage}ptr @__cplus_coro_alloc(i64 %size){fn_attrs} {{\n  \
+             %p = call ptr @malloc(i64 %size)\n  \
+             ret ptr %p\n\
+             }}\n"
+        ));
+        out.push_str(&format!(
+            "define {linkage}void @__cplus_coro_free(ptr %p){fn_attrs} {{\n  \
+             call void @free(ptr %p)\n  \
+             ret void\n\
+             }}\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "@__cplus_coro_pool_heads = {linkage}thread_local global [7 x ptr] zeroinitializer, align 8\n"
+        ));
+        out.push_str(&format!(
+            "@__cplus_coro_pool_counts = {linkage}thread_local global [7 x i64] zeroinitializer, align 8\n"
+        ));
+        out.push_str(&format!(
+            "define {linkage}ptr @__cplus_coro_alloc(i64 %size){fn_attrs} {{\n\
+             entry:\n\
+             %le64 = icmp ule i64 %size, 64\n\
+             br i1 %le64, label %b0, label %c1\n\
+             b0:\n\
+             br label %pooled\n\
+             c1:\n\
+             %le128 = icmp ule i64 %size, 128\n\
+             br i1 %le128, label %b1, label %c2\n\
+             b1:\n\
+             br label %pooled\n\
+             c2:\n\
+             %le256 = icmp ule i64 %size, 256\n\
+             br i1 %le256, label %b2, label %c3\n\
+             b2:\n\
+             br label %pooled\n\
+             c3:\n\
+             %le512 = icmp ule i64 %size, 512\n\
+             br i1 %le512, label %b3, label %c4\n\
+             b3:\n\
+             br label %pooled\n\
+             c4:\n\
+             %le1024 = icmp ule i64 %size, 1024\n\
+             br i1 %le1024, label %b4, label %c5\n\
+             b4:\n\
+             br label %pooled\n\
+             c5:\n\
+             %le2048 = icmp ule i64 %size, 2048\n\
+             br i1 %le2048, label %b5, label %c6\n\
+             b5:\n\
+             br label %pooled\n\
+             c6:\n\
+             %le4096 = icmp ule i64 %size, 4096\n\
+             br i1 %le4096, label %b6, label %oversized\n\
+             b6:\n\
+             br label %pooled\n\
+             pooled:\n\
+             %b = phi i64 [ 0, %b0 ], [ 1, %b1 ], [ 2, %b2 ], [ 3, %b3 ], [ 4, %b4 ], [ 5, %b5 ], [ 6, %b6 ]\n\
+             %csz = phi i64 [ 64, %b0 ], [ 128, %b1 ], [ 256, %b2 ], [ 512, %b3 ], [ 1024, %b4 ], [ 2048, %b5 ], [ 4096, %b6 ]\n\
+             %hslot = getelementptr inbounds [7 x ptr], ptr @__cplus_coro_pool_heads, i64 0, i64 %b\n\
+             %head = load ptr, ptr %hslot, align 8\n\
+             %has_cached = icmp ne ptr %head, null\n\
+             br i1 %has_cached, label %hit, label %miss\n\
+             hit:\n\
+             %user_hit = getelementptr inbounds i8, ptr %head, i64 16\n\
+             %next = load ptr, ptr %user_hit, align 8\n\
+             store ptr %next, ptr %hslot, align 8\n\
+             %cslot = getelementptr inbounds [7 x i64], ptr @__cplus_coro_pool_counts, i64 0, i64 %b\n\
+             %cnt = load i64, ptr %cslot, align 8\n\
+             %cnt1 = sub i64 %cnt, 1\n\
+             store i64 %cnt1, ptr %cslot, align 8\n\
+             ret ptr %user_hit\n\
+             miss:\n\
+             %mtot = add i64 %csz, 16\n\
+             %mraw = call ptr @malloc(i64 %mtot)\n\
+             %mok = icmp ne ptr %mraw, null\n\
+             br i1 %mok, label %minit, label %oom\n\
+             minit:\n\
+             store ptr @__cplus_coro_pool_heads, ptr %mraw, align 8\n\
+             %mbs = getelementptr inbounds i8, ptr %mraw, i64 8\n\
+             store i64 %b, ptr %mbs, align 8\n\
+             %muser = getelementptr inbounds i8, ptr %mraw, i64 16\n\
+             ret ptr %muser\n\
+             oversized:\n\
+             %otot = add i64 %size, 16\n\
+             %oraw = call ptr @malloc(i64 %otot)\n\
+             %ook = icmp ne ptr %oraw, null\n\
+             br i1 %ook, label %oinit, label %oom\n\
+             oinit:\n\
+             store ptr null, ptr %oraw, align 8\n\
+             %obs = getelementptr inbounds i8, ptr %oraw, i64 8\n\
+             store i64 -1, ptr %obs, align 8\n\
+             %ouser = getelementptr inbounds i8, ptr %oraw, i64 16\n\
+             ret ptr %ouser\n\
+             oom:\n\
+             ret ptr null\n\
+             }}\n"
+        ));
+        out.push_str(&format!(
+            "define {linkage}void @__cplus_coro_free(ptr %p){fn_attrs} {{\n\
+             entry:\n\
+             %is_null = icmp eq ptr %p, null\n\
+             br i1 %is_null, label %done, label %check\n\
+             check:\n\
+             %raw = getelementptr i8, ptr %p, i64 -16\n\
+             %owner = load ptr, ptr %raw, align 8\n\
+             %bslot = getelementptr inbounds i8, ptr %raw, i64 8\n\
+             %b = load i64, ptr %bslot, align 8\n\
+             %same = icmp eq ptr %owner, @__cplus_coro_pool_heads\n\
+             %in_range = icmp ult i64 %b, 7\n\
+             %can_pool = and i1 %same, %in_range\n\
+             br i1 %can_pool, label %check_cap, label %do_free\n\
+             check_cap:\n\
+             %cslot = getelementptr inbounds [7 x i64], ptr @__cplus_coro_pool_counts, i64 0, i64 %b\n\
+             %cnt = load i64, ptr %cslot, align 8\n\
+             %has_room = icmp slt i64 %cnt, 64\n\
+             br i1 %has_room, label %push_pool, label %do_free\n\
+             push_pool:\n\
+             %hslot = getelementptr inbounds [7 x ptr], ptr @__cplus_coro_pool_heads, i64 0, i64 %b\n\
+             %head = load ptr, ptr %hslot, align 8\n\
+             store ptr %head, ptr %p, align 8\n\
+             store ptr %raw, ptr %hslot, align 8\n\
+             %cnt1 = add i64 %cnt, 1\n\
+             store i64 %cnt1, ptr %cslot, align 8\n\
+             ret void\n\
+             do_free:\n\
+             call void @free(ptr %raw)\n\
+             ret void\n\
+             done:\n\
+             ret void\n\
+             }}\n"
+        ));
+    }
     // Checked-arithmetic intrinsics used in debug mode for signed integers
     // of every supported width. Always declared; LLVM drops unused ones.
     for op in ["sadd", "ssub", "smul"] {
@@ -8170,7 +8333,7 @@ fn gen_async_method(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
     out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @malloc(i64 %.coro.size)\n");
+    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(
@@ -8193,22 +8356,35 @@ fn gen_async_method(
 
     let mut next_idx: u32 = 0;
     if let Some(rcv) = sig.receiver {
-        let self_by_ptr =
-            receiver_passes_by_ptr(&Ty::Struct(struct_id), rcv, types);
-        if self_by_ptr {
+        let self_ty = Ty::Struct(struct_id);
+        let self_by_ptr = receiver_passes_by_ptr(&self_ty, rcv, types);
+        if matches!(rcv, Receiver::Take) && self_by_ptr {
+            // `take this` arrives as a pointer into the caller's stack frame;
+            // copy into a coroutine-frame alloca before any suspend so the
+            // value stays alive across suspensions and drops once at exit.
+            let slot = state.alloca_named("self", self_ty.clone());
+            let loaded = state.next_tmp();
+            state.gen_load(&loaded, &self_ty, &format!("%{}", next_idx));
+            state.gen_store(&self_ty, &loaded, &slot);
+            state.bind("self", slot.clone(), self_ty.clone());
+            state.register_value_drop("self", &slot, &self_ty, true);
+        } else if self_by_ptr {
             let recv_name = format!("%{}", next_idx);
-            state.bind("self", recv_name, Ty::Struct(struct_id));
+            state.bind("self", recv_name, self_ty);
         } else {
             // v0.0.8 fix A: Copy `this` (Read) arrives by value; spill to
             // a slot so `this.x` field reads keep their place shape.
-            let slot = state.alloca_named("self", Ty::Struct(struct_id));
+            let slot = state.alloca_named("self", self_ty.clone());
             state.body.push_str(&format!(
                 "  store {} %{}, ptr {}\n",
-                llvm_ty(&Ty::Struct(struct_id), types),
+                llvm_ty(&self_ty, types),
                 next_idx,
                 slot
             ));
-            state.bind("self", slot, Ty::Struct(struct_id));
+            state.bind("self", slot.clone(), self_ty.clone());
+            if matches!(rcv, Receiver::Take) {
+                state.register_value_drop("self", &slot, &self_ty, true);
+            }
         }
         next_idx += 1;
     }
@@ -8226,11 +8402,15 @@ fn gen_async_method(
                 slot
             ));
             state.bind(&param.name.name, slot.clone(), pty.clone());
+            if ps.mode.is_take() {
+                state.register_value_drop(&param.name.name, &slot, pty, true);
+            }
         }
         next_idx += 1;
     }
 
     let _body_value = state.gen_block_expr(&m.body);
+    state.pop_scope();
 
     // Body fall-off: same handling as gen_async_function — Unit methods
     // fall through cleanly, non-Unit ones store undef (sema rejects
@@ -8269,7 +8449,7 @@ fn gen_async_method(
     );
     state
         .body
-        .push_str("  call void @free(ptr %.coro.mem_free)\n");
+        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -8415,7 +8595,7 @@ fn gen_gen_method(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
     out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @malloc(i64 %.coro.size)\n");
+    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(Ty::Unit, sigs, types, str_lits, mode, test_mode, md, tramps);
@@ -8432,20 +8612,30 @@ fn gen_gen_method(
     // `this` (Read) is value-passed (v0.0.8 fix A) — spill to a slot so
     // `this.x` keeps its place shape.
     if let Some(rcv) = sig.receiver {
-        let self_by_ptr =
-            receiver_passes_by_ptr(&Ty::Struct(struct_id), rcv, types);
-        if self_by_ptr {
+        let self_ty = Ty::Struct(struct_id);
+        let self_by_ptr = receiver_passes_by_ptr(&self_ty, rcv, types);
+        if matches!(rcv, Receiver::Take) && self_by_ptr {
+            let slot = state.alloca_named("self", self_ty.clone());
+            let loaded = state.next_tmp();
+            state.gen_load(&loaded, &self_ty, &format!("%{}", next_idx));
+            state.gen_store(&self_ty, &loaded, &slot);
+            state.bind("self", slot.clone(), self_ty.clone());
+            state.register_value_drop("self", &slot, &self_ty, true);
+        } else if self_by_ptr {
             let recv_name = format!("%{}", next_idx);
-            state.bind("self", recv_name, Ty::Struct(struct_id));
+            state.bind("self", recv_name, self_ty);
         } else {
-            let slot = state.alloca_named("self", Ty::Struct(struct_id));
+            let slot = state.alloca_named("self", self_ty.clone());
             state.body.push_str(&format!(
                 "  store {} %{}, ptr {}\n",
-                llvm_ty(&Ty::Struct(struct_id), types),
+                llvm_ty(&self_ty, types),
                 next_idx,
                 slot
             ));
-            state.bind("self", slot, Ty::Struct(struct_id));
+            state.bind("self", slot.clone(), self_ty.clone());
+            if matches!(rcv, Receiver::Take) {
+                state.register_value_drop("self", &slot, &self_ty, true);
+            }
         }
         next_idx += 1;
     }
@@ -8464,12 +8654,16 @@ fn gen_gen_method(
                 slot
             ));
             state.bind(&param.name.name, slot.clone(), pty.clone());
+            if ps.mode.is_take() {
+                state.register_value_drop(&param.name.name, &slot, pty, true);
+            }
         }
         next_idx += 1;
     }
 
     state.emit_gen_initial_suspend();
     let _body_value = state.gen_block_expr(&m.body);
+    state.pop_scope();
 
     // gen-method body is Unit-typed (it `yield`s values rather than
     // returning one). Fall-off / `return;` both branch into final_suspend.
@@ -8493,7 +8687,7 @@ fn gen_gen_method(
     );
     state
         .body
-        .push_str("  call void @free(ptr %.coro.mem_free)\n");
+        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -8617,7 +8811,7 @@ fn gen_gen_function(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
     out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @malloc(i64 %.coro.size)\n");
+    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(Ty::Unit, sigs, types, str_lits, mode, test_mode, md, tramps);
@@ -8645,11 +8839,15 @@ fn gen_gen_function(
                 slot
             ));
             state.bind(&param.name.name, slot.clone(), pty.clone());
+            if ps.mode.is_take() {
+                state.register_value_drop(&param.name.name, &slot, pty, true);
+            }
         }
     }
 
     state.emit_gen_initial_suspend();
     let _body_value = state.gen_block_expr(&f.body);
+    state.pop_scope();
 
     // Gen fn body is Unit-typed. Fall-off and explicit `return;` both
     // branch into the final-suspend block (the consumer's next() will
@@ -8674,7 +8872,7 @@ fn gen_gen_function(
     );
     state
         .body
-        .push_str("  call void @free(ptr %.coro.mem_free)\n");
+        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -8828,7 +9026,7 @@ fn gen_async_function(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
     out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @malloc(i64 %.coro.size)\n");
+    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     // Build a FnState configured for async-body emission. The body's
@@ -8870,10 +9068,14 @@ fn gen_async_function(
                 slot
             ));
             state.bind(&param.name.name, slot.clone(), pty.clone());
+            if ps.mode.is_take() {
+                state.register_value_drop(&param.name.name, &slot, pty, true);
+            }
         }
     }
 
     let _body_value = state.gen_block_expr(&f.body);
+    state.pop_scope();
     let _ = body_start_offset;
 
     // If the body fell off the end without an explicit `return`, that's
@@ -8925,7 +9127,7 @@ fn gen_async_function(
     );
     state
         .body
-        .push_str("  call void @free(ptr %.coro.mem_free)\n");
+        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -9279,7 +9481,7 @@ fn gen_gen_enum_method(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
     out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @malloc(i64 %.coro.size)\n");
+    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(Ty::Unit, sigs, types, str_lits, mode, test_mode, md, tramps);
@@ -9292,8 +9494,18 @@ fn gen_gen_enum_method(
     state.collect_moved_bindings(&m.body);
 
     let mut next_idx: u32 = 0;
-    if let Some(_rcv) = sig.receiver {
-        state.bind("self", format!("%{}", next_idx), Ty::Enum(enum_id));
+    if let Some(rcv) = sig.receiver {
+        let self_ty = Ty::Enum(enum_id);
+        if matches!(rcv, Receiver::Take) {
+            let slot = state.alloca_named("self", self_ty.clone());
+            let loaded = state.next_tmp();
+            state.gen_load(&loaded, &self_ty, &format!("%{}", next_idx));
+            state.gen_store(&self_ty, &loaded, &slot);
+            state.bind("self", slot.clone(), self_ty.clone());
+            state.register_value_drop("self", &slot, &self_ty, true);
+        } else {
+            state.bind("self", format!("%{}", next_idx), self_ty);
+        }
         next_idx += 1;
     }
     for (param, ps) in m.params.iter().zip(sig.params.iter()) {
@@ -9310,12 +9522,16 @@ fn gen_gen_enum_method(
                 slot
             ));
             state.bind(&param.name.name, slot.clone(), pty.clone());
+            if ps.mode.is_take() {
+                state.register_value_drop(&param.name.name, &slot, pty, true);
+            }
         }
         next_idx += 1;
     }
 
     state.emit_gen_initial_suspend();
     let _ = state.gen_block_expr(&m.body);
+    state.pop_scope();
     if !state.terminated {
         state.emit_terminator("br label %.coro.final_suspend");
     }
@@ -9336,7 +9552,7 @@ fn gen_gen_enum_method(
     );
     state
         .body
-        .push_str("  call void @free(ptr %.coro.mem_free)\n");
+        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -10284,6 +10500,7 @@ enum DropDisposition {
 enum ScopeExit {
     Drop(DropEntry),
     Defer(Expr),
+    CoroDestroy(String),
 }
 
 /// Phase 8 slice 8.STR.1: registry of unique string literals collected
@@ -10373,6 +10590,13 @@ struct FnState<'a> {
     /// hooks for) every frame from the innermost down to this one before jumping,
     /// so owned locals in the current iteration are dropped, not leaked.
     loop_scope_depth: Vec<usize>,
+    /// Depth of `temp_scopes` on entry to each enclosing loop, so `break` and
+    /// `continue` drain temporaries created inside the current iteration before
+    /// jumping past `close_temp_scope`.
+    loop_temp_depth: Vec<usize>,
+    /// True while emitting a `defer` body during scope teardown, preventing
+    /// any hypothetical re-entrant teardown from recursing infinitely.
+    emitting_defer: bool,
     /// Slice 1E (v0.0.2): single-use hint set by `StmtKind::Return` when the
     /// statement is `return foo(args);` and the call qualifies for
     /// `musttail` (return type matches enclosing fn; no Drop/defer entries
@@ -10512,6 +10736,8 @@ impl<'a> FnState<'a> {
             test_mode,
             loop_labels: Vec::new(),
             loop_scope_depth: Vec::new(),
+            loop_temp_depth: Vec::new(),
+            emitting_defer: false,
             pending_musttail: false,
             enclosing_params: Vec::new(),
             tail_call_eligible: false,
@@ -11143,6 +11369,9 @@ impl<'a> FnState<'a> {
         if !self.terminated {
             let frame = self.scope_exits.last().cloned().unwrap_or_default();
             for entry in frame.iter().rev() {
+                if self.terminated {
+                    break;
+                }
                 self.emit_scope_exit(entry);
             }
             // v0.0.7 Slice 1.1: emit `llvm.lifetime.end` for each alloca
@@ -11152,11 +11381,13 @@ impl<'a> FnState<'a> {
             // On the terminated branch the `ret` follows immediately and
             // the stack frame is destroyed wholesale — lifetime.end is
             // unnecessary there.
-            let allocas = self.scope_allocas.last().cloned().unwrap_or_default();
-            for (slot, size) in allocas.iter().rev() {
-                self.body.push_str(&format!(
-                    "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {slot})\n"
-                ));
+            if !self.terminated {
+                let allocas = self.scope_allocas.last().cloned().unwrap_or_default();
+                for (slot, size) in allocas.iter().rev() {
+                    self.body.push_str(&format!(
+                        "  call void @llvm.lifetime.end.p0(i64 {size}, ptr {slot})\n"
+                    ));
+                }
             }
         }
         self.scopes.pop();
@@ -11286,6 +11517,39 @@ impl<'a> FnState<'a> {
         let v = self.gen_expr(e);
         self.close_temp_scope();
         v
+    }
+
+    /// Evaluate a value-discarded expression (`StmtKind::Expr`, `defer`, loop
+    /// body tail, C-style `for` update) and register any owned Drop rvalue
+    /// result in the active temp scope so it is destroyed instead of leaked.
+    ///
+    /// Note: a trivial `{ x }` block around a non-Copy `Ident` disarms `x`'s
+    /// drop flag in `gen_block_expr` (treating it as moved out), so it MUST
+    /// be temp-dropped here even though `is_place_expr` unwraps `{ *p }`.
+    fn gen_discarded_expr(&mut self, e: &Expr) {
+        let v = self.gen_expr(e);
+        let moved_block_ident = matches!(&e.kind, ExprKind::Block(_))
+            && matches!(
+                Self::trivial_block_tail(e).map(|t| &t.kind),
+                Some(ExprKind::Ident(_))
+            );
+        if !Self::is_place_expr(e) || moved_block_ident {
+            if let Some((val, ty)) = v {
+                if self.needs_drop(&ty) {
+                    let slot = self.alloca_anon(ty.clone());
+                    self.emit(&format!("store {} {}, ptr {}", self.lty(&ty), val, slot));
+                    self.register_temp(slot, ty);
+                }
+            }
+        }
+    }
+
+    /// Evaluate a discarded expression inside its own temp scope (for loop
+    /// tails, C-style `for` updates, and `defer` bodies).
+    fn gen_discarded_expr_scoped(&mut self, e: &Expr) {
+        self.open_temp_scope();
+        self.gen_discarded_expr(e);
+        self.close_temp_scope();
     }
 
     /// A *place* expression — `gen_place` returns an address into existing
@@ -11928,10 +12192,15 @@ impl<'a> FnState<'a> {
         match entry {
             ScopeExit::Drop(d) => self.emit_conditional_drop(d),
             ScopeExit::Defer(e) => {
-                // Re-emit the deferred expression as a discard-value
-                // expression statement. Side effects fire; the result
-                // (if any) is dropped on the floor.
-                let _ = self.gen_expr(e);
+                if self.emitting_defer {
+                    return;
+                }
+                self.emitting_defer = true;
+                self.gen_discarded_expr_scoped(e);
+                self.emitting_defer = false;
+            }
+            ScopeExit::CoroDestroy(hdl) => {
+                self.emit(&format!("call void @llvm.coro.destroy(ptr {hdl})"));
             }
         }
     }
@@ -11946,8 +12215,22 @@ impl<'a> FnState<'a> {
     /// ends in `ret`, so the non-returning path drops each temp exactly once
     /// in its own block.
     fn emit_all_temp_scope_exits(&mut self) {
-        let scopes: Vec<Vec<(String, Ty, String)>> =
-            self.temp_scopes.iter().rev().cloned().collect();
+        self.emit_temp_scope_exits_to(0);
+    }
+
+    /// Drop owned temporaries in all temp scopes down to `min_depth`,
+    /// innermost first, without popping them. Used by `break`/`continue` so
+    /// temporaries created inside a loop iteration (e.g. `while let` or
+    /// `match mk() { ... => break }`) are destroyed before jumping out.
+    fn emit_temp_scope_exits_to(&mut self, min_depth: usize) {
+        if self.temp_scopes.len() <= min_depth {
+            return;
+        }
+        let scopes: Vec<Vec<(String, Ty, String)>> = self.temp_scopes[min_depth..]
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
         for scope in &scopes {
             for (slot, ty, flag) in scope.iter().rev() {
                 if self.terminated {
@@ -11984,6 +12267,7 @@ impl<'a> FnState<'a> {
     /// `.coro.final_suspend`'s cleanup is bare (its scope is already popped), so
     /// this adds no double-free.
     fn emit_coro_cancel_drops(&mut self) {
+        self.emit_all_temp_scope_exits();
         let frames: Vec<Vec<ScopeExit>> = self.scope_exits.iter().rev().cloned().collect();
         for frame in &frames {
             for entry in frame.iter().rev() {
@@ -12694,21 +12978,7 @@ impl<'a> FnState<'a> {
             } => self.gen_while(cond, body, attributes),
             StmtKind::For(fl, attributes) => self.gen_for(fl, attributes),
             StmtKind::Expr(e) => {
-                let v = self.gen_expr(e);
-                // v0.0.26: a bare expression statement that yields an owned Drop
-                // *rvalue* (`Foo::make();`, `x.method_returning_owned();`) leaks
-                // it today — spill and drop at statement end. A place expression
-                // (`x;`, `p.field;`) aliases a binding that already owns the
-                // value, so it is left alone (dropping it would double-free).
-                if !Self::is_place_expr(e) {
-                    if let Some((val, ty)) = v {
-                        if self.needs_drop(&ty) {
-                            let slot = self.alloca_anon(ty.clone());
-                            self.emit(&format!("store {} {}, ptr {}", self.lty(&ty), val, slot));
-                            self.register_temp(slot, ty);
-                        }
-                    }
-                }
+                self.gen_discarded_expr(e);
             }
             StmtKind::Defer(e) => {
                 // Lexical defer: register the expression to run at the
@@ -12728,7 +12998,11 @@ impl<'a> FnState<'a> {
                     .last()
                     .expect("sema rejects `break` outside a loop (E0353)")
                     .clone();
-                // Drop the current iteration's owned locals before leaving.
+                // Drain temporaries created inside this iteration first, then
+                // drop the current iteration's owned locals before leaving.
+                if let Some(&tdepth) = self.loop_temp_depth.last() {
+                    self.emit_temp_scope_exits_to(tdepth);
+                }
                 if let Some(&depth) = self.loop_scope_depth.last() {
                     self.emit_scope_exits_to(depth);
                 }
@@ -12740,7 +13014,11 @@ impl<'a> FnState<'a> {
                     .last()
                     .expect("sema rejects `continue` outside a loop (E0353)")
                     .clone();
-                // Drop the current iteration's owned locals before re-iterating.
+                // Drain temporaries created inside this iteration first, then
+                // drop the current iteration's owned locals before re-iterating.
+                if let Some(&tdepth) = self.loop_temp_depth.last() {
+                    self.emit_temp_scope_exits_to(tdepth);
+                }
                 if let Some(&depth) = self.loop_scope_depth.last() {
                     self.emit_scope_exits_to(depth);
                 }
@@ -12792,6 +13070,7 @@ impl<'a> FnState<'a> {
         // `continue` in a `loop` jumps back to `head`; `break` jumps to `exit`.
         self.loop_labels.push((head.clone(), exit.clone()));
         self.loop_scope_depth.push(self.scope_exits.len());
+        self.loop_temp_depth.push(self.temp_scopes.len());
         self.push_scope();
         for s in &body.stmts {
             if self.terminated {
@@ -12802,9 +13081,9 @@ impl<'a> FnState<'a> {
         if !self.terminated {
             if let Some(tail) = &body.tail {
                 // The tail is an evaluation point, not a statement — it needs
-                // the same temp bracket `gen_stmt` gives the statements above,
-                // or its temporaries accumulate for the life of the loop.
-                let _ = self.gen_expr_scoped(tail);
+                // the same temp bracket and rvalue drop `StmtKind::Expr` gives
+                // statements, or Drop values returned by the tail leak.
+                self.gen_discarded_expr_scoped(tail);
             }
         }
         // v0.0.16: emit this iteration's scope-exit drops (+ lifetime.end) BEFORE
@@ -12822,6 +13101,7 @@ impl<'a> FnState<'a> {
         }
         self.loop_labels.pop();
         self.loop_scope_depth.pop();
+        self.loop_temp_depth.pop();
         self.open_block(&exit);
     }
 
@@ -12848,6 +13128,7 @@ impl<'a> FnState<'a> {
         // exits to `exit`. Slice 4-end.
         self.loop_labels.push((head.clone(), exit.clone()));
         self.loop_scope_depth.push(self.scope_exits.len());
+        self.loop_temp_depth.push(self.temp_scopes.len());
         self.push_scope();
         for s in &body.stmts {
             if self.terminated {
@@ -12858,7 +13139,7 @@ impl<'a> FnState<'a> {
         if !self.terminated {
             if let Some(tail) = &body.tail {
                 // value discarded; temps bracketed per iteration (see gen_loop)
-                let _ = self.gen_expr_scoped(tail);
+                self.gen_discarded_expr_scoped(tail);
             }
         }
         // v0.0.16: drops before the back-edge — see gen_loop for the rationale
@@ -12871,6 +13152,7 @@ impl<'a> FnState<'a> {
         }
         self.loop_labels.pop();
         self.loop_scope_depth.pop();
+        self.loop_temp_depth.pop();
 
         self.open_block(&exit);
     }
@@ -12952,6 +13234,14 @@ impl<'a> FnState<'a> {
         self.emit(&format!("{hdl} = extractvalue {iter_llvm} {iter_v}, 0"));
 
         self.push_scope();
+        // Register the coroutine frame destruction as a scope-exit hook so
+        // normal exhaustion, `break`, AND early `return` inside the loop body
+        // all destroy the generator frame exactly once (no frame/local leak on
+        // early `return`).
+        self.scope_exits
+            .last_mut()
+            .expect("push_scope pushed a frame")
+            .push(ScopeExit::CoroDestroy(hdl.clone()));
         // The slot is hoisted once; the NAME is bound per trip, inside the
         // body's scope, so that scope owns what the slot holds (below).
         let var_slot = self.alloca_named(&var.name, elem_ty.clone());
@@ -12999,6 +13289,7 @@ impl<'a> FnState<'a> {
         // `continue` should jump back to head; `break` to exit.
         self.loop_labels.push((head.clone(), exit.clone()));
         self.loop_scope_depth.push(self.scope_exits.len());
+        self.loop_temp_depth.push(self.temp_scopes.len());
         self.push_scope();
         // THE BINDING OWNS THE ELEMENT. `yield` disarmed the generator's
         // drop of it (`gen_yield_expr`), so this is now its only owner: it
@@ -13019,7 +13310,7 @@ impl<'a> FnState<'a> {
         if !self.terminated {
             if let Some(tail) = &body.tail {
                 // per-iteration temp bracket — see gen_loop
-                let _ = self.gen_expr_scoped(tail);
+                self.gen_discarded_expr_scoped(tail);
             }
         }
         // v0.0.16: drops before the back-edge (pop_scope skips hooks once
@@ -13030,14 +13321,13 @@ impl<'a> FnState<'a> {
         }
         self.loop_labels.pop();
         self.loop_scope_depth.pop();
+        self.loop_temp_depth.pop();
 
         self.open_block(&exit);
-        // Destroy the iterator's frame so the malloc'd coroutine state
-        // is freed once iteration completes. On an early exit the frame is
-        // suspended at the yield whose value this loop already took — the
-        // generator's own copy was disarmed by that yield — so the cancel
-        // edge drops only what the generator still owns.
-        self.emit(&format!("call void @llvm.coro.destroy(ptr {hdl})"));
+        // `pop_scope` runs the `ScopeExit::CoroDestroy` registered above,
+        // freeing the malloc'd coroutine state and running its cancel edge
+        // on early exit (while `return` inside the body runs the same hook
+        // via `emit_all_scope_exits`).
         self.pop_scope();
     }
 
@@ -13115,6 +13405,7 @@ impl<'a> FnState<'a> {
                 // route it through `step`, not back to `head`. Slice 4-end.
                 self.loop_labels.push((step.clone(), exit.clone()));
                 self.loop_scope_depth.push(self.scope_exits.len());
+                self.loop_temp_depth.push(self.temp_scopes.len());
                 self.push_scope();
                 for s in &body.stmts {
                     if self.terminated {
@@ -13125,7 +13416,7 @@ impl<'a> FnState<'a> {
                 if !self.terminated {
                     if let Some(tail) = &body.tail {
                         // per-iteration temp bracket — see gen_loop
-                        let _ = self.gen_expr_scoped(tail);
+                        self.gen_discarded_expr_scoped(tail);
                     }
                 }
                 // v0.0.16: drops before the back-edge (to `step`) — else
@@ -13136,6 +13427,7 @@ impl<'a> FnState<'a> {
                 }
                 self.loop_labels.pop();
                 self.loop_scope_depth.pop();
+                self.loop_temp_depth.pop();
 
                 // Step block. v0.0.7 Slice 1.3: the back-edge gets `!llvm.loop`.
                 self.open_block(&step);
@@ -13199,6 +13491,7 @@ impl<'a> FnState<'a> {
                 // route through `step`. Slice 4-end.
                 self.loop_labels.push((step.clone(), exit.clone()));
                 self.loop_scope_depth.push(self.scope_exits.len());
+                self.loop_temp_depth.push(self.temp_scopes.len());
                 self.push_scope();
                 for s in &body.stmts {
                     if self.terminated {
@@ -13209,7 +13502,7 @@ impl<'a> FnState<'a> {
                 if !self.terminated {
                     if let Some(tail) = &body.tail {
                         // per-iteration temp bracket — see gen_loop
-                        let _ = self.gen_expr_scoped(tail);
+                        self.gen_discarded_expr_scoped(tail);
                     }
                 }
                 // v0.0.16: drops before the back-edge (to `step`) — else
@@ -13220,13 +13513,14 @@ impl<'a> FnState<'a> {
                 }
                 self.loop_labels.pop();
                 self.loop_scope_depth.pop();
+                self.loop_temp_depth.pop();
 
                 // Step block: run update list, branch back to head. The updates
                 // are re-evaluated per iteration too, so each gets its own temp
                 // bracket rather than the enclosing statement's.
                 self.open_block(&step);
                 for u in update {
-                    let _ = self.gen_expr_scoped(u);
+                    self.gen_discarded_expr_scoped(u);
                 }
                 // v0.0.7 Slice 1.3: back-edge gets `!llvm.loop`.
                 let md = self.loop_metadata_for(attributes);
@@ -14869,16 +15163,17 @@ impl<'a> FnState<'a> {
         }
         match &e.kind {
             ExprKind::Ident(name) => {
-                // v0.0.9 Phase 4: module-scope `static` write. The
-                // global symbol IS the place — no alloca, no load.
-                // A `static` is always mutable, so reaching here means a
-                // permitted write.
+                // Local bindings shadow module-scope `static`s — check locals
+                // first so a local sharing a name with a `static` never reads
+                // or mutates the global symbol.
+                if let Some((slot, ty)) = self.lookup(name).cloned() {
+                    return (slot, ty);
+                }
                 let static_ty: Option<Ty> = self.md.statics.borrow().get(name).cloned();
                 if let Some(ty) = static_ty {
                     return (format!("@{}", self.static_symbol(name)), ty);
                 }
-                let (slot, ty) = self.lookup(name).expect("sema validated").clone();
-                (slot, ty)
+                unreachable!("sema validated identifier `{name}`")
             }
             ExprKind::Field { receiver, name } => {
                 let (recv_slot, recv_ty) = self.gen_place(receiver);
@@ -14990,10 +15285,10 @@ impl<'a> FnState<'a> {
     fn place_ty(&self, e: &Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::Ident(name) => {
-                if let Some(ty) = self.md.statics.borrow().get(name).cloned() {
-                    return Some(ty);
+                if let Some((_, ty)) = self.lookup(name) {
+                    return Some(ty.clone());
                 }
-                self.lookup(name).map(|(_, ty)| ty.clone())
+                self.md.statics.borrow().get(name).cloned()
             }
             ExprKind::Field { receiver, name } => match self.place_ty(receiver)? {
                 Ty::Struct(id) => {
@@ -15003,6 +15298,13 @@ impl<'a> FnState<'a> {
             },
             ExprKind::Index { receiver, .. } => match self.place_ty(receiver)? {
                 Ty::Array(elem, _) => Some(*elem),
+                Ty::RawPtr(inner) => Some(*inner),
+                _ => None,
+            },
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => match self.place_ty(operand)? {
                 Ty::RawPtr(inner) => Some(*inner),
                 _ => None,
             },
@@ -15690,7 +15992,12 @@ impl<'a> FnState<'a> {
             .variants
             .get(variant_name)
             .copied()
-            .expect("sema validated variant name");
+            .unwrap_or_else(|| {
+                panic!(
+                    "sema validated variant name: missing `{}::{}`",
+                    enum_name, variant_name
+                )
+            });
         // Plain enum (no payloads anywhere): its bare integer VALUE
         // (v0.0.27 — explicit discriminants; the index before that).
         if !info.is_tagged {
@@ -16678,8 +16985,16 @@ impl<'a> FnState<'a> {
                 let pty_lty = self.lty(pty);
                 let slot = self.alloca_anon(pty.clone());
                 self.emit(&format!("store {pty_lty} {v}, ptr {slot}, align {al}"));
+                if !Self::is_place_expr(a) && self.needs_drop(pty) {
+                    self.register_temp(slot.clone(), pty.clone());
+                }
                 arg_vals.push((slot, "ptr".to_string()));
             } else {
+                if !take && !Self::is_place_expr(a) && self.needs_drop(pty) {
+                    let slot = self.alloca_anon(pty.clone());
+                    self.gen_store(pty, &v, &slot);
+                    self.register_temp(slot, pty.clone());
+                }
                 arg_vals.push((v, self.lty(pty)));
                 // A `fn(take R)` param consumes the arg: disarm the caller's drop.
                 if take && !is_copy_ty(pty, self.types) {
@@ -16835,6 +17150,12 @@ impl<'a> FnState<'a> {
         }
         if name == "__cplus_reactor_yield_now" {
             return Some(self.gen_reactor_yield_now());
+        }
+        if name == "__cplus_coro_self" {
+            return Some(Some(("%.coro.hdl".to_string(), Ty::RawPtr(Box::new(Ty::U8)))));
+        }
+        if name == "__cplus_coro_suspend" {
+            return Some(self.gen_coro_suspend());
         }
         // `#take::[T](p: *T) -> T` → the same load `*p` emits. It differs from
         // a plain deref only in what it CLAIMS: the caller has disarmed the
@@ -17029,6 +17350,11 @@ impl<'a> FnState<'a> {
                     }
                 }
                 let (v, _) = self.gen_value_arg(a, pty);
+                if !move_flag && !Self::is_place_expr(a) && self.needs_drop(pty) {
+                    let slot = self.alloca_anon(pty.clone());
+                    self.gen_store(pty, &v, &slot);
+                    self.register_temp(slot, pty.clone());
+                }
                 // v0.0.8 post-bench-gap: mirror `restrict *T` at the
                 // scalar-arg call site so it matches the callee's
                 // `ptr noalias noundef` signature.
@@ -17626,6 +17952,14 @@ impl<'a> FnState<'a> {
 
     fn gen_await_expr(&mut self, inner_expr: &Expr) -> Option<(String, Ty)> {
         let (inner_v, inner_ty) = self.gen_expr(inner_expr).expect("await on void expr");
+        // An rvalue `Future[T]` (`await mk()`) is not owned by any local binding;
+        // spill and register it in the active temp scope so `Future::drop`
+        // destroys the frame at statement end AND on cancel.
+        if !Self::is_place_expr(inner_expr) && self.needs_drop(&inner_ty) {
+            let slot = self.alloca_anon(inner_ty.clone());
+            self.gen_store(&inner_ty, &inner_v, &slot);
+            self.register_temp(slot, inner_ty.clone());
+        }
         // Inner must be Future[U]. Pull U out via the struct's generic origin.
         let u_ty = match &inner_ty {
             // The receiver must be an instantiation of stdlib's
@@ -17728,12 +18062,9 @@ impl<'a> FnState<'a> {
         // then freed twice. `cancelling_through_an_awaited_LOCAL_destroys_once`
         // is that case, and it SIGBUSes without this.
         //
-        // Dropping the temporaries too is not merely symmetry: with the
-        // explicit destroy gone, they are the only thing that frees an
-        // `await mk()` frame on a cancel. Both are safe to run here because
-        // this edge terminates into `.coro.cleanup` — nothing downstream will
-        // drop them again.
-        self.emit_all_temp_scope_exits();
+        // `emit_coro_cancel_drops` drains `temp_scopes` first, then runs local
+        // drops. Both are safe to run here because this edge terminates into
+        // `.coro.cleanup` — nothing downstream will drop them again.
         self.emit_coro_cancel_drops();
         self.emit_terminator("br label %.coro.cleanup");
 
@@ -17812,6 +18143,11 @@ impl<'a> FnState<'a> {
             .map(|(_, a)| a)
             .unwrap_or(8);
         let (future_v, future_ty) = self.gen_expr(&args[0]).expect("block_on future arg");
+        if !Self::is_place_expr(&args[0]) && self.needs_drop(&future_ty) {
+            let slot = self.alloca_anon(future_ty.clone());
+            self.gen_store(&future_ty, &future_v, &slot);
+            self.register_temp(slot, future_ty.clone());
+        }
         let future_llvm = self.lty(&future_ty);
         let hdl = self.next_tmp();
         self.emit(&format!("{hdl} = extractvalue {future_llvm} {future_v}, 0"));
@@ -17866,43 +18202,44 @@ impl<'a> FnState<'a> {
         let has_waiters = self.next_tmp();
         let np = self.next_tmp();
         let has_pending = self.next_tmp();
+        let post_done = self.next_tmp();
         let poll_val = self.next_tmp();
         self.body
             .push_str("  call i32 @stdlib_reactor_drain_pending_v1()\n");
-        self.body
-            .push_str(&format!("  {nw} = call i32 @stdlib_reactor_waiter_count_v1()\n"));
-        self.body
-            .push_str(&format!("  {has_waiters} = icmp sgt i32 {nw}, 0\n"));
-        let poll_bb = self.next_block_label();
-        let idle_bb = self.next_block_label();
-        let recheck_bb = self.next_block_label();
-        let resume_bb = self.next_block_label();
-        let still_parked = self.next_tmp();
+        // Re-check done immediately after draining pending tasks: if this frame
+        // just finished, return without blocking on unrelated background waiters.
         self.body.push_str(&format!(
-            "  br i1 {has_waiters}, label %{poll_bb}, label %{idle_bb}\n"
+            "  {post_done} = call i1 @llvm.coro.done(ptr {hdl})\n"
         ));
-        self.body.push_str(&format!("{poll_bb}:\n"));
-        self.body
-            .push_str(&format!("  {poll_val} = call i32 @stdlib_reactor_poll_one_event_v1()\n"));
-        self.body.push_str(&format!("  br label %{loop_bb}\n"));
-        self.body.push_str(&format!("{idle_bb}:\n"));
+        let check_pending_bb = self.next_block_label();
+        let check_waiters_bb = self.next_block_label();
+        let poll_bb = self.next_block_label();
+        let resume_bb = self.next_block_label();
+        self.body.push_str(&format!(
+            "  br i1 {post_done}, label %{extract_bb}, label %{check_pending_bb}\n"
+        ));
+        // If draining notified awaiters enqueued newly-ready frames, keep
+        // draining before parking in the kernel event loop.
+        self.body.push_str(&format!("{check_pending_bb}:\n"));
         self.body
             .push_str(&format!("  {np} = call i32 @stdlib_reactor_pending_count_v1()\n"));
         self.body
             .push_str(&format!("  {has_pending} = icmp sgt i32 {np}, 0\n"));
         self.body.push_str(&format!(
-            "  br i1 {has_pending}, label %{loop_bb}, label %{recheck_bb}\n"
+            "  br i1 {has_pending}, label %{loop_bb}, label %{check_waiters_bb}\n"
         ));
-        // The drain above may have run THIS frame to completion (it was in
-        // the pending queue as a notified awaiter): a done frame's resume
-        // pointer is null, so the fallback must re-check before it resumes.
-        self.body.push_str(&format!("{recheck_bb}:\n"));
+        self.body.push_str(&format!("{check_waiters_bb}:\n"));
+        self.body
+            .push_str(&format!("  {nw} = call i32 @stdlib_reactor_waiter_count_v1()\n"));
+        self.body
+            .push_str(&format!("  {has_waiters} = icmp sgt i32 {nw}, 0\n"));
         self.body.push_str(&format!(
-            "  {still_parked} = call i1 @llvm.coro.done(ptr {hdl})\n"
+            "  br i1 {has_waiters}, label %{poll_bb}, label %{resume_bb}\n"
         ));
-        self.body.push_str(&format!(
-            "  br i1 {still_parked}, label %{loop_bb}, label %{resume_bb}\n"
-        ));
+        self.body.push_str(&format!("{poll_bb}:\n"));
+        self.body
+            .push_str(&format!("  {poll_val} = call i32 @stdlib_reactor_poll_one_event_v1()\n"));
+        self.body.push_str(&format!("  br label %{loop_bb}\n"));
         self.body.push_str(&format!("{resume_bb}:\n"));
         self.body
             .push_str(&format!("  call void @llvm.coro.resume(ptr {hdl})\n"));
@@ -18171,6 +18508,31 @@ impl<'a> FnState<'a> {
         self.body.push_str(&format!("{trap_bb}:\n"));
         self.body
             .push_str("  call void @llvm.trap()\n  unreachable\n");
+        self.body.push_str(&format!("{resume_bb}:\n"));
+        self.terminated = false;
+        None
+    }
+
+    /// `#coro_suspend()` — suspend the enclosing coroutine once without
+    /// enqueuing it on the pending queue. The caller must have arranged
+    /// resumption (via the reactor's awaiter or notifier table) first.
+    fn gen_coro_suspend(&mut self) -> Option<(String, Ty)> {
+        let suspend_v = self.next_tmp();
+        let resume_bb = self.next_block_label();
+        let ramp_bb = self.next_block_label();
+        let cancel_bb = self.next_block_label();
+        self.emit(&format!(
+            "{suspend_v} = call i8 @llvm.coro.suspend(token none, i1 false)"
+        ));
+        self.emit_terminator(&format!(
+            "switch i8 {suspend_v}, label %{ramp_bb} [i8 0, label %{resume_bb} i8 1, label %{cancel_bb}]"
+        ));
+        self.body.push_str(&format!("{cancel_bb}:\n"));
+        self.terminated = false;
+        self.emit_coro_cancel_drops();
+        self.emit_terminator("br label %.coro.cleanup");
+        self.body.push_str(&format!("{ramp_bb}:\n"));
+        self.body.push_str("  br label %.coro.end\n");
         self.body.push_str(&format!("{resume_bb}:\n"));
         self.terminated = false;
         None
@@ -18672,6 +19034,8 @@ impl<'a> FnState<'a> {
                 if let ExprKind::Ident(n) = &receiver.kind {
                     self.mark_moved(n);
                 }
+            } else if !Self::is_place_expr(receiver) && self.needs_drop(&recv_ty) {
+                self.register_temp(recv_ptr.clone(), recv_ty.clone());
             }
             let (v, ret) =
                 self.gen_enum_method_call_inner(&recv_ptr, &enum_name, &name.name, &info, args);
@@ -18830,6 +19194,11 @@ impl<'a> FnState<'a> {
                 }
             } else {
                 let (v, _) = self.gen_value_arg(a, pty);
+                if !move_flag && !Self::is_place_expr(a) && self.needs_drop(pty) {
+                    let slot = self.alloca_anon(pty.clone());
+                    self.gen_store(pty, &v, &slot);
+                    self.register_temp(slot, pty.clone());
+                }
                 // v0.0.8 post-bench-gap: mirror `restrict *T` noalias
                 // at the scalar-arg call site to match the callee's
                 // `ptr noalias noundef` signature.
@@ -18946,6 +19315,11 @@ impl<'a> FnState<'a> {
                 }
             } else {
                 let (v, _) = self.gen_value_arg(a, pty);
+                if !move_flag && !Self::is_place_expr(a) && self.needs_drop(pty) {
+                    let slot = self.alloca_anon(pty.clone());
+                    self.gen_store(pty, &v, &slot);
+                    self.register_temp(slot, pty.clone());
+                }
                 // v0.0.8 post-bench-gap: mirror `restrict *T` noalias
                 // at the scalar-arg call site to match the callee's
                 // `ptr noalias noundef` signature.
@@ -19107,6 +19481,11 @@ impl<'a> FnState<'a> {
                 }
             } else {
                 let (v, _) = self.gen_value_arg(a, pty);
+                if !move_flag && !Self::is_place_expr(a) && self.needs_drop(pty) {
+                    let slot = self.alloca_anon(pty.clone());
+                    self.gen_store(pty, &v, &slot);
+                    self.register_temp(slot, pty.clone());
+                }
                 // v0.0.8 post-bench-gap: mirror `restrict *T` noalias
                 // at the scalar-arg call site to match the callee's
                 // `ptr noalias noundef` signature.
@@ -19560,6 +19939,20 @@ impl<'a> FnState<'a> {
             }
         }
 
+        // Self-assignment `x = x` of an identical bare Ident binding is a no-op.
+        // Without this guard, `gen_expr(value)` loads a shallow bit-copy, the
+        // pre-drop below frees `%x.addr`, and the store writes the freed pointer
+        // back into `%x.addr` (immediate UAF + double-free on subsequent move).
+        if matches!(op, AssignOp::Assign) {
+            let lhs_inner = Self::trivial_block_tail(target).unwrap_or(target);
+            let rhs_inner = Self::trivial_block_tail(value).unwrap_or(value);
+            if let (ExprKind::Ident(ln), ExprKind::Ident(rn)) = (&lhs_inner.kind, &rhs_inner.kind) {
+                if ln == rn {
+                    return;
+                }
+            }
+        }
+
         // Compute the place slot (Ident or Field chain). gen_place returns
         // a pointer that we can store to directly.
         let (slot, target_ty) = self.gen_place(target);
@@ -19628,6 +20021,13 @@ impl<'a> FnState<'a> {
                         self.emit_flag_gated_drop(&target_ty, &slot, &flag);
                         self.gen_store(&target_ty, &to_store, &slot);
                         self.gen_store(&Ty::Bool, "true", &flag);
+                        stored = true;
+                    } else {
+                        // Either a `DropDisposition::Always` local, a `ref`
+                        // parameter / `ref this`, or a `static` — always live,
+                        // so drop the previous value before overwriting it.
+                        self.gen_drop_in_place(&target_ty, &slot);
+                        self.gen_store(&target_ty, &to_store, &slot);
                         stored = true;
                     }
                 }

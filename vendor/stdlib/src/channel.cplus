@@ -34,6 +34,7 @@ import "./option" as option;
 import "./status" as status;
 import "./thread" as thread;
 import "./sync_sys" as sync_sys;
+import "./wake" as wake;
 
 extern fn malloc(n: usize) -> *u8;
 extern fn realloc(p: *u8, n: usize) -> *u8;
@@ -86,7 +87,8 @@ fn off_tail() -> usize { return 144 as usize; }
 fn off_capacity() -> usize { return 152 as usize; }
 fn off_buffer() -> usize { return 160 as usize; }
 fn off_closed() -> usize { return 168 as usize; }
-fn header_bytes() -> usize { return 176 as usize; }
+fn off_wake() -> usize { return 176 as usize; }
+fn header_bytes() -> usize { return 184 as usize; }
 
 // A `Channel` is always a live heap block, so on allocation failure `new`
 // returns `None` rather than trapping. If the header allocates but the element
@@ -110,10 +112,12 @@ fn new[T]() -> option::Option[Channel[T]] {
     let tail_ptr: *usize = { (raw + off_tail()) as *usize };
     let cap_ptr: *usize = { (raw + off_capacity()) as *usize };
     let closed_ptr: *u64 = { (raw + off_closed()) as *u64 };
+    let wake_ptr: **u8 = { (raw + off_wake()) as **u8 };
     { *head_ptr = 0 as usize; }
     { *tail_ptr = 0 as usize; }
     { *cap_ptr = initial_capacity(); }
     { *closed_ptr = 0 as u64; }
+    { *wake_ptr = 0 as *u8; }
     // allocate the element buffer
     let elem_bytes: usize = #size_of::[T]();
     let buf_bytes: usize = initial_capacity() *% elem_bytes;
@@ -190,7 +194,15 @@ impl Channel[T] {
         tail = tail +% (1 as usize);
         { *tail_ptr = tail; }
         let _e2: i32 = { sync_sys::cond_signal(cond_ptr) };
+        let wake_ctrl: *u8 = { *((this._ctrl + off_wake()) as **u8) };
+        if wake_ctrl.is_not_null() {
+            wake::retain_raw(wake_ctrl);
+        }
         let _e3: i32 = { sync_sys::mutex_unlock(mutex_ptr) };
+        if wake_ctrl.is_not_null() {
+            wake::signal_raw(wake_ctrl);
+            wake::release_raw(wake_ctrl);
+        }
         return status::Status::Ok;
     }
 
@@ -283,8 +295,39 @@ impl Channel[T] {
         let _e1: i32 = { sync_sys::mutex_lock(mutex_ptr) };
         { *closed_ptr = 1 as u64; }
         let _e2: i32 = { sync_sys::cond_broadcast(cond_ptr) };
+        let wake_ctrl: *u8 = { *((this._ctrl + off_wake()) as **u8) };
+        if wake_ctrl.is_not_null() {
+            wake::retain_raw(wake_ctrl);
+        }
         let _e3: i32 = { sync_sys::mutex_unlock(mutex_ptr) };
+        if wake_ctrl.is_not_null() {
+            wake::signal_raw(wake_ctrl);
+            wake::release_raw(wake_ctrl);
+        }
         return;
+    }
+
+    // Lazily create (or share) this channel's reactor wakeup signal so async
+    // receivers wake immediately on `send` / `close` without timer polling,
+    // while purely synchronous channels allocate zero file descriptors.
+    fn wake_signal(this) -> option::Option[wake::WakeSignal] {
+        let mutex_ptr: *u8 = { this._ctrl + off_mutex() };
+        let wake_slot: **u8 = { (this._ctrl + off_wake()) as **u8 };
+        let _e1: i32 = { sync_sys::mutex_lock(mutex_ptr) };
+        var ctrl: *u8 = { *wake_slot };
+        if ctrl.is_null() {
+            ctrl = wake::alloc_raw();
+            if ctrl.is_not_null() {
+                { *wake_slot = ctrl; }
+            }
+        }
+        if ctrl.is_null() {
+            let _eu: i32 = { sync_sys::mutex_unlock(mutex_ptr) };
+            return option::Option[wake::WakeSignal]::None;
+        }
+        let sig: wake::WakeSignal = wake::from_raw_retained(ctrl);
+        let _eu: i32 = { sync_sys::mutex_unlock(mutex_ptr) };
+        return option::Option[wake::WakeSignal]::Some(sig);
     }
 
     // Snapshot of refcount. Racy except in single-threaded use.
@@ -318,6 +361,11 @@ impl Channel[T] {
                 let elem_ptr: *T = { typed_buf + i };
                 { #drop_in_place::[T](elem_ptr); }
                 i = i +% (1 as usize);
+            }
+            let wake_slot: **u8 = { (this._ctrl + off_wake()) as **u8 };
+            let wake_ctrl: *u8 = { *wake_slot };
+            if wake_ctrl.is_not_null() {
+                wake::release_raw(wake_ctrl);
             }
             let _e1: i32 = { sync_sys::cond_destroy(cond_ptr) };
             let _e2: i32 = { sync_sys::mutex_destroy(mutex_ptr) };

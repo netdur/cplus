@@ -49,6 +49,67 @@ fn now_millis() -> i64 {
     return ms;
 }
 
+// ───────────────────── monotonic clock (synchronous) ─────────────
+// Deadlines and elapsed-time measurements must never jump backwards when NTP
+// or the user adjusts the system clock. `Instant` and `monotonic_millis` read
+// CLOCK_MONOTONIC on POSIX and QPC / GetTickCount64 on Windows.
+
+// Monotonic nanoseconds since an arbitrary boot epoch. Falls back to
+// wall-clock millis * 1_000_000 only if the OS monotonic clock fails.
+fn monotonic_nanos() -> i64 {
+    let ns: i64 = time_sys::monotonic_nanos_raw();
+    if ns < (0 as i64) {
+        return now_millis() * (1000000 as i64);
+    }
+    return ns;
+}
+
+// Monotonic milliseconds since an arbitrary boot epoch.
+fn monotonic_millis() -> i64 {
+    let ms: i64 = time_sys::monotonic_millis_raw();
+    if ms < (0 as i64) {
+        return now_millis();
+    }
+    return ms;
+}
+
+// A point on the monotonic clock, suitable for measuring durations and
+// computing deadlines without wall-clock drift. Copy value.
+struct Instant {
+    _nanos: i64,
+}
+
+impl Instant {
+    // Capture the current monotonic timestamp.
+    fn now() -> Instant {
+        return Instant { _nanos: monotonic_nanos() };
+    }
+
+    // Nanoseconds elapsed between `since` and `this`, clamped to 0 if `since`
+    // is later than `this`.
+    fn duration_nanos(this, since: Instant) -> i64 {
+        if this._nanos <= since._nanos {
+            return 0 as i64;
+        }
+        return this._nanos - since._nanos;
+    }
+
+    // Whole milliseconds elapsed between `since` and `this`, clamped to 0.
+    fn duration_millis(this, since: Instant) -> i64 {
+        return this.duration_nanos(since: since) / (1000000 as i64);
+    }
+
+    // Nanoseconds elapsed from `this` until now.
+    fn elapsed_nanos(this) -> i64 {
+        return Instant::now().duration_nanos(since: this);
+    }
+
+    // Whole milliseconds elapsed from `this` until now.
+    fn elapsed_millis(this) -> i64 {
+        return Instant::now().duration_millis(since: this);
+    }
+}
+
 // ───────────────────────────── tests ─────────────────────────────
 
 // THE INTRINSIC, not `Future::wait`, and it is a one-line difference for
@@ -129,4 +190,18 @@ fn now_is_a_plausible_epoch_time() {
     let ms: i64 = now_millis();
     assert ms > (s - (2 as i64)) * (1000 as i64);   // millis not behind seconds
     assert (ms / (1000 as i64)) >= (s - (2 as i64)); // and consistent within a couple s
+}
+
+#[test]
+fn instant_measures_monotonic_elapsed_time() {
+    let start: Instant = Instant::now();
+    let m0: i64 = monotonic_millis();
+    sleep(25 as u64).wait();
+    let end: Instant = Instant::now();
+    let m1: i64 = monotonic_millis();
+    assert end.duration_nanos(since: start) >= (20000000 as i64);
+    assert end.duration_millis(since: start) >= (20 as i64);
+    assert start.elapsed_millis() >= (20 as i64);
+    assert start.duration_nanos(since: end) == (0 as i64);
+    assert (m1 - m0) >= (20 as i64);
 }

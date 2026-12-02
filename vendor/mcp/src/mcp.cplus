@@ -1,0 +1,649 @@
+// vendor/mcp — General Model Context Protocol (MCP) Client & Server
+// (Streamable HTTP + newline-delimited stdio) built on Tracks 1–3:
+//   - Track 1: async runtime (`http::open_stream`, `http_server::serve_listener`, `WakeSignal`)
+//   - Track 2: derived `codec::{Encode, Decode, Schema}` + `json::schema_of` + `json::validate`
+//   - Track 3: `vendor/http`, `vendor/http_server`
+
+import "stdlib/text" as text;
+import "stdlib/vec" as vec;
+import "stdlib/option" as option;
+import "stdlib/result" as result;
+import "stdlib/status" as status;
+import "stdlib/codec" as codec;
+import "stdlib/str" as strx;
+import "stdlib/net" as net;
+import "stdlib/wake" as wake;
+import "stdlib/executor" as executor;
+import "json/json" as json;
+import "http/http" as http;
+import "http_server/http_server" as http_server;
+import "./llm" as llm;
+
+const MCP_PROTOCOL_VERSION: str = "2025-03-26";
+
+// ==========================================================================
+// Typed MCP Protocol Messages (Derived Track 2 Encode / Decode / Schema)
+// ==========================================================================
+
+struct Implementation {
+    name: text::Text,
+    version: text::Text,
+}
+impl Implementation: codec::Encode {}
+impl Implementation: codec::Decode {}
+impl Implementation: codec::Schema {}
+
+struct ToolsCapability {
+    #[rename("listChanged")]
+    #[default]
+    list_changed: bool,
+}
+impl ToolsCapability: codec::Encode {}
+impl ToolsCapability: codec::Decode {}
+impl ToolsCapability: codec::Schema {}
+
+struct ServerCapabilities {
+    tools: ToolsCapability,
+}
+impl ServerCapabilities: codec::Encode {}
+impl ServerCapabilities: codec::Decode {}
+impl ServerCapabilities: codec::Schema {}
+
+struct InitializeParams {
+    #[rename("protocolVersion")]
+    protocol_version: text::Text,
+    #[rename("clientInfo")]
+    client_info: Implementation,
+}
+impl InitializeParams: codec::Encode {}
+impl InitializeParams: codec::Decode {}
+impl InitializeParams: codec::Schema {}
+
+struct InitializeResult {
+    #[rename("protocolVersion")]
+    protocol_version: text::Text,
+    #[rename("serverInfo")]
+    server_info: Implementation,
+    capabilities: ServerCapabilities,
+}
+impl InitializeResult: codec::Encode {}
+impl InitializeResult: codec::Decode {}
+impl InitializeResult: codec::Schema {}
+
+struct ToolInfo {
+    name: text::Text,
+    description: text::Text,
+    #[rename("inputSchema")]
+    input_schema: json::Value,
+}
+impl ToolInfo: codec::Encode {}
+impl ToolInfo: codec::Decode {}
+
+struct ToolsListResult {
+    tools: vec::Vec[ToolInfo],
+}
+impl ToolsListResult: codec::Encode {}
+impl ToolsListResult: codec::Decode {}
+
+struct ToolCallParams {
+    name: text::Text,
+    arguments: json::Value,
+}
+impl ToolCallParams: codec::Encode {}
+impl ToolCallParams: codec::Decode {}
+
+struct ContentItem {
+    #[rename("type")]
+    kind: text::Text,
+    text: text::Text,
+}
+impl ContentItem: codec::Encode {}
+impl ContentItem: codec::Decode {}
+impl ContentItem: codec::Schema {}
+
+struct ToolCallResult {
+    content: vec::Vec[ContentItem],
+    #[rename("isError")]
+    #[default]
+    is_error: bool,
+}
+impl ToolCallResult: codec::Encode {}
+impl ToolCallResult: codec::Decode {}
+
+struct JsonRpcError {
+    code: i64,
+    message: text::Text,
+}
+impl JsonRpcError: codec::Encode {}
+impl JsonRpcError: codec::Decode {}
+
+struct JsonRpcRequest {
+    jsonrpc: text::Text,
+    id: option::Option[json::Value],
+    method: text::Text,
+    params: option::Option[json::Value],
+}
+impl JsonRpcRequest: codec::Encode {}
+impl JsonRpcRequest: codec::Decode {}
+
+struct JsonRpcResponse {
+    jsonrpc: text::Text,
+    id: json::Value,
+    #[default]
+    result: option::Option[json::Value],
+    #[default]
+    error: option::Option[JsonRpcError],
+}
+impl JsonRpcResponse: codec::Encode {}
+impl JsonRpcResponse: codec::Decode {}
+
+// ==========================================================================
+// Helper Constructors
+// ==========================================================================
+
+fn text_result(output: str, is_error: bool = false) -> ToolCallResult {
+    var items: vec::Vec[ContentItem] = vec::new::[ContentItem]();
+    let _a: status::Status = items.append(ContentItem {
+        kind: text::from_str("text"),
+        text: text::from_str(output),
+    });
+    return ToolCallResult { content: items, is_error: is_error };
+}
+
+fn json_result[T: codec::Encode](value: T, is_error: bool = false) -> ToolCallResult {
+    let encoded: text::Text = json::encode_to_text::[T](value);
+    return text_result(encoded.view(), is_error: is_error);
+}
+
+fn _clone_json(v: json::Value) -> json::Value {
+    let txt: text::Text = v.to_text();
+    match json::Value::parse(source: txt.view()) {
+        result::Result::Ok(c) => { return c; }
+        result::Result::Err(_) => { return json::Value::Null; }
+    }
+}
+
+fn _rpc_ok(take id: json::Value, take payload: json::Value) -> text::Text {
+    let resp: JsonRpcResponse = JsonRpcResponse {
+        jsonrpc: text::from_str("2.0"),
+        id: id,
+        result: option::Option[json::Value]::Some(payload),
+        error: option::Option[JsonRpcError]::None,
+    };
+    return json::encode_to_text::[JsonRpcResponse](resp);
+}
+
+fn _rpc_err(take id: json::Value, code: i64, message: str) -> text::Text {
+    let resp: JsonRpcResponse = JsonRpcResponse {
+        jsonrpc: text::from_str("2.0"),
+        id: id,
+        result: option::Option[json::Value]::None,
+        error: option::Option[JsonRpcError]::Some(JsonRpcError {
+            code: code,
+            message: text::from_str(message),
+        }),
+    };
+    return json::encode_to_text::[JsonRpcResponse](resp);
+}
+
+// ==========================================================================
+// MCP Server (Auto JSON Schema + Draft 2020-12 Input Validation)
+// ==========================================================================
+
+struct _ToolEntry {
+    name: text::Text,
+    description: text::Text,
+    schema: json::Value,
+    handler: fn(json::Value, *u8) -> ToolCallResult,
+    opaque ctx: *u8,
+}
+
+struct McpServer {
+    name: text::Text,
+    version: text::Text,
+    session_id: text::Text,
+    _tools: vec::Vec[_ToolEntry],
+}
+
+impl McpServer {
+    fn new(name: str, version: str, session_id: str = "cplus-mcp-session-1") -> McpServer {
+        return McpServer {
+            name: text::from_str(name),
+            version: text::from_str(version),
+            session_id: text::from_str(session_id),
+            _tools: vec::new::[_ToolEntry](),
+        };
+    }
+
+    // Register a tool whose input JSON Schema is automatically generated from
+    // `In: codec::Schema` (Track 2) and validated on every incoming `tools/call`
+    // via `json::validate` before invoking `handler`.
+    fn register_tool_with_schema[In: codec::Schema](
+        ref this,
+        name: str,
+        description: str,
+        handler: fn(json::Value, *u8) -> ToolCallResult,
+        ctx: *u8 = 0 as *u8,
+    ) -> status::Status {
+        let schema: json::Value = json::schema_of::[In]();
+        return this._tools.append(_ToolEntry {
+            name: text::from_str(name),
+            description: text::from_str(description),
+            schema: schema,
+            handler: handler,
+            ctx: ctx,
+        });
+    }
+
+    // Handle one JSON-RPC 2.0 request line. Returns `None` for notifications
+    // (messages without an `id`), or `Some(json_response)` for requests.
+    fn handle_jsonrpc(this, raw_json: str) -> option::Option[text::Text] {
+        guard let result::Result::Ok(req) = json::decode_from_str::[JsonRpcRequest](raw_json) else {
+            return option::Option[text::Text]::Some(
+                _rpc_err(json::Value::Null, (0 - 32700) as i64, "parse error: invalid JSON-RPC request")
+            );
+        };
+        let JsonRpcRequest { jsonrpc, id, method, params } = req;
+        let _jr: text::Text = jsonrpc;
+        guard let option::Option::Some(id_val) = id else {
+            // Notification (e.g. `notifications/initialized`) — no response per JSON-RPC 2.0.
+            return option::Option[text::Text]::None;
+        };
+
+        let m: str = method.view();
+        if m == "initialize" {
+            let res: InitializeResult = InitializeResult {
+                protocol_version: text::from_str(MCP_PROTOCOL_VERSION),
+                server_info: Implementation {
+                    name: this.name.clone(),
+                    version: this.version.clone(),
+                },
+                capabilities: ServerCapabilities {
+                    tools: ToolsCapability { list_changed: false },
+                },
+            };
+            return option::Option[text::Text]::Some(
+                _rpc_ok(id_val, json::encode_to_value::[InitializeResult](res))
+            );
+        }
+
+        if m == "ping" {
+            return option::Option[text::Text]::Some(
+                _rpc_ok(id_val, json::Value::Object(vec::new::[json::Member]()))
+            );
+        }
+
+        if m == "tools/list" {
+            var list: vec::Vec[ToolInfo] = vec::new::[ToolInfo]();
+            var i: usize = 0 as usize;
+            while i < this._tools.count() {
+                match this._tools.at_ptr(i) {
+                    option::Option::Some(te) => {
+                        let _a: status::Status = list.append(ToolInfo {
+                            name: { (*te).name.clone() },
+                            description: { (*te).description.clone() },
+                            input_schema: _clone_json((*te).schema),
+                        });
+                    }
+                    option::Option::None => {}
+                }
+                i = i +% (1 as usize);
+            }
+            let res: ToolsListResult = ToolsListResult { tools: list };
+            return option::Option[text::Text]::Some(
+                _rpc_ok(id_val, json::encode_to_value::[ToolsListResult](res))
+            );
+        }
+
+        if m == "tools/call" {
+            guard let option::Option::Some(params_val) = params else {
+                return option::Option[text::Text]::Some(
+                    _rpc_err(id_val, (0 - 32602) as i64, "missing params for tools/call")
+                );
+            };
+            guard let result::Result::Ok(call_p) = json::decode_from_value::[ToolCallParams](params_val) else {
+                return option::Option[text::Text]::Some(
+                    _rpc_err(id_val, (0 - 32602) as i64, "invalid tools/call params")
+                );
+            };
+            var ti: usize = 0 as usize;
+            while ti < this._tools.count() {
+                match this._tools.at_ptr(ti) {
+                    option::Option::Some(te) => {
+                        if { (*te).name.view() } == call_p.name.view() {
+                            // Automatic Draft 2020-12 JSON Schema validation!
+                            match json::validate(call_p.arguments, against: (*te).schema) {
+                                result::Result::Ok(_) => {
+                                    let h: fn(json::Value, *u8) -> ToolCallResult = (*te).handler;
+                                    let call_res: ToolCallResult = h(call_p.arguments, (*te).ctx);
+                                    return option::Option[text::Text]::Some(
+                                        _rpc_ok(id_val, json::encode_to_value::[ToolCallResult](call_res))
+                                    );
+                                }
+                                result::Result::Err(verrs) => {
+                                    var msg: text::Text = text::from_str("schema validation failed");
+                                    match verrs.at_ptr(0 as usize) {
+                                        option::Option::Some(ve) => {
+                                            let p: str = { (*ve).path.view() };
+                                            let d: str = { (*ve).message.view() };
+                                            msg = "schema validation failed at '${p}': ${d}";
+                                        }
+                                        option::Option::None => {}
+                                    }
+                                    return option::Option[text::Text]::Some(
+                                        _rpc_err(id_val, (0 - 32602) as i64, msg.view())
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    option::Option::None => {}
+                }
+                ti = ti +% (1 as usize);
+            }
+            return option::Option[text::Text]::Some(
+                _rpc_err(id_val, (0 - 32601) as i64, "unknown tool")
+            );
+        }
+
+        return option::Option[text::Text]::Some(
+            _rpc_err(id_val, (0 - 32601) as i64, "method not found")
+        );
+    }
+
+    // Process newline-delimited JSON-RPC messages (stdio transport framing).
+    fn process_stdio_batch(this, input: str) -> text::Text {
+        var out: text::Text = text::new();
+        let n: usize = #str_len(input);
+        let p: *u8 = #str_ptr(input);
+        var pos: usize = 0 as usize;
+        while pos < n {
+            var end: usize = pos;
+            while end < n && { *(p + end) } != 10u8 { end = end +% (1 as usize); }
+            let line: str = { #str_from_raw_parts(p + pos, end -% pos) }.trim();
+            if #str_len(line) > (0 as usize) {
+                match this.handle_jsonrpc(line) {
+                    option::Option::Some(reply) => {
+                        let _a: status::Status = out.append(reply.view());
+                        let _nl: status::Status = out.append("\n");
+                    }
+                    option::Option::None => {}
+                }
+            }
+            pos = end +% (1 as usize);
+        }
+        return out;
+    }
+}
+
+// Mount an `McpServer` onto a `http_server::Router` as a Streamable HTTP endpoint.
+fn _mcp_http_handler(req: http_server::ServerRequest, ctx: *u8) -> http_server::ServerResponse {
+    let srv: *McpServer = ctx as *McpServer;
+    let body: text::Text = req.body_text();
+    match (*srv).handle_jsonrpc(body.view()) {
+        option::Option::Some(reply) => {
+            var resp: http_server::ServerResponse = http_server::ServerResponse::json_raw(reply.view(), status: 200);
+            let _h: status::Status = resp.set_header("Mcp-Session-Id", to: { (*srv).session_id.view() });
+            return resp;
+        }
+        option::Option::None => {
+            var resp: http_server::ServerResponse = http_server::ServerResponse::new(status: 202);
+            let _h: status::Status = resp.set_header("Mcp-Session-Id", to: { (*srv).session_id.view() });
+            return resp;
+        }
+    }
+}
+
+fn mount_streamable_http(ref router: http_server::Router, path: str, server: *McpServer) -> status::Status {
+    return router.post(path, _mcp_http_handler, ctx: server as *u8);
+}
+
+// ==========================================================================
+// Streamable-HTTP MCP Client
+// ==========================================================================
+
+struct McpClient {
+    endpoint: text::Text,
+    session_id: option::Option[text::Text],
+    _next_id: i64,
+}
+
+impl McpClient {
+    fn new(endpoint: str) -> McpClient {
+        return McpClient {
+            endpoint: text::from_str(endpoint),
+            session_id: option::Option[text::Text]::None,
+            _next_id: 1 as i64,
+        };
+    }
+
+    async fn _rpc(
+        ref this,
+        take method: text::Text,
+        take params: option::Option[json::Value],
+    ) -> result::Result[JsonRpcResponse, text::Text] {
+        let id_num: i64 = this._next_id;
+        this._next_id = this._next_id +% (1 as i64);
+        let rpc_req: JsonRpcRequest = JsonRpcRequest {
+            jsonrpc: text::from_str("2.0"),
+            id: option::Option[json::Value]::Some(json::Value::Number(id_num as f64)),
+            method: method,
+            params: params,
+        };
+        var req: http::Request = http::Request::new(this.endpoint.view(), method: http::Method::Post);
+        let _a: status::Status = req.set_header("Accept", to: "application/json, text/event-stream");
+        match this.session_id {
+            option::Option::Some(sid) => {
+                let _s: status::Status = req.set_header("Mcp-Session-Id", to: sid.view());
+            }
+            option::Option::None => {}
+        }
+        let _j: status::Status = req.set_json::[JsonRpcRequest](rpc_req);
+
+        guard let result::Result::Ok(stream) = await http::open_stream(req) else {
+            return result::Result[JsonRpcResponse, text::Text]::Err(text::from_str("HTTP transport failed"));
+        };
+        match stream.header("Mcp-Session-Id") {
+            option::Option::Some(sid) => {
+                this.session_id = option::Option[text::Text]::Some(sid);
+            }
+            option::Option::None => {}
+        }
+        guard let result::Result::Ok(resp) = await stream.collect() else {
+            return result::Result[JsonRpcResponse, text::Text]::Err(text::from_str("failed reading MCP response"));
+        };
+        guard let result::Result::Ok(rpc_resp) = resp.decode_json::[JsonRpcResponse]() else {
+            return result::Result[JsonRpcResponse, text::Text]::Err(text::from_str("invalid JSON-RPC response"));
+        };
+        return result::Result[JsonRpcResponse, text::Text]::Ok(rpc_resp);
+    }
+
+    async fn initialize(
+        ref this,
+        take client_name: text::Text,
+        take client_version: text::Text,
+    ) -> result::Result[InitializeResult, text::Text] {
+        let p: InitializeParams = InitializeParams {
+            protocol_version: text::from_str(MCP_PROTOCOL_VERSION),
+            client_info: Implementation { name: client_name, version: client_version },
+        };
+        let pv: json::Value = json::encode_to_value::[InitializeParams](p);
+        guard let result::Result::Ok(rpc) = await this._rpc("initialize".to_text(), option::Option[json::Value]::Some(pv))
+            else result::Result::Err(e) {
+            return result::Result[InitializeResult, text::Text]::Err(e);
+        };
+        let JsonRpcResponse { jsonrpc, id, result, error } = rpc;
+        let _j1: text::Text = jsonrpc;
+        let _i1: json::Value = id;
+        let _e1: option::Option[JsonRpcError] = error;
+        guard let option::Option::Some(rv) = result else {
+            return result::Result[InitializeResult, text::Text]::Err(text::from_str("initialize returned error"));
+        };
+        guard let result::Result::Ok(init) = json::decode_from_value::[InitializeResult](rv) else {
+            return result::Result[InitializeResult, text::Text]::Err(text::from_str("malformed initialize result"));
+        };
+        return result::Result[InitializeResult, text::Text]::Ok(init);
+    }
+
+    async fn list_tools(ref this) -> result::Result[ToolsListResult, text::Text] {
+        guard let result::Result::Ok(rpc) = await this._rpc("tools/list".to_text(), option::Option[json::Value]::None)
+            else result::Result::Err(e) {
+            return result::Result[ToolsListResult, text::Text]::Err(e);
+        };
+        let JsonRpcResponse { jsonrpc, id, result, error } = rpc;
+        let _j2: text::Text = jsonrpc;
+        let _i2: json::Value = id;
+        let _e2: option::Option[JsonRpcError] = error;
+        guard let option::Option::Some(rv) = result else {
+            return result::Result[ToolsListResult, text::Text]::Err(text::from_str("tools/list returned error"));
+        };
+        guard let result::Result::Ok(list) = json::decode_from_value::[ToolsListResult](rv) else {
+            return result::Result[ToolsListResult, text::Text]::Err(text::from_str("malformed tools/list result"));
+        };
+        return result::Result[ToolsListResult, text::Text]::Ok(list);
+    }
+
+    async fn call_tool[Args: codec::Encode](
+        ref this,
+        take name: text::Text,
+        args: Args,
+    ) -> result::Result[ToolCallResult, text::Text] {
+        let call_p: ToolCallParams = ToolCallParams {
+            name: name,
+            arguments: json::encode_to_value::[Args](args),
+        };
+        let pv: json::Value = json::encode_to_value::[ToolCallParams](call_p);
+        guard let result::Result::Ok(rpc) = await this._rpc("tools/call".to_text(), option::Option[json::Value]::Some(pv))
+            else result::Result::Err(e) {
+            return result::Result[ToolCallResult, text::Text]::Err(e);
+        };
+        let JsonRpcResponse { jsonrpc, id, result, error } = rpc;
+        let _j3: text::Text = jsonrpc;
+        let _i3: json::Value = id;
+        match error {
+            option::Option::Some(err) => {
+                return result::Result[ToolCallResult, text::Text]::Err(err.message.clone());
+            }
+            option::Option::None => {}
+        }
+        guard let option::Option::Some(rv) = result else {
+            return result::Result[ToolCallResult, text::Text]::Err(text::from_str("empty tools/call result"));
+        };
+        guard let result::Result::Ok(res) = json::decode_from_value::[ToolCallResult](rv) else {
+            return result::Result[ToolCallResult, text::Text]::Err(text::from_str("malformed tools/call result"));
+        };
+        return result::Result[ToolCallResult, text::Text]::Ok(res);
+    }
+}
+
+// ==========================================================================
+// End-to-End Streamable-HTTP & Stdio MCP Tests
+// ==========================================================================
+
+#[doc("Add two integers")]
+struct _AddInput {
+    #[doc("Left operand")]
+    a: i64,
+    #[doc("Right operand")]
+    b: i64,
+}
+impl _AddInput: codec::Encode {}
+impl _AddInput: codec::Decode {}
+impl _AddInput: codec::Schema {}
+
+struct _AddOutput {
+    sum: i64,
+}
+impl _AddOutput: codec::Encode {}
+impl _AddOutput: codec::Decode {}
+
+fn _handle_add(args: json::Value, _ctx: *u8) -> ToolCallResult {
+    guard let result::Result::Ok(inp) = json::decode_from_value::[_AddInput](args) else {
+        return text_result("decode failed", is_error: true);
+    };
+    return json_result::[_AddOutput](_AddOutput { sum: inp.a +% inp.b });
+}
+
+async fn _run_mcp_http_srv(
+    take l: net::TcpListener,
+    r: *http_server::Router,
+    take s: wake::WakeSignal,
+) -> bool {
+    await http_server::serve_listener(l, r, s);
+    return true;
+}
+
+#[test]
+async fn mcp_streamable_http_and_stdio_validate_schemas_and_execute_tools() {
+    var srv: McpServer = McpServer::new("calc-mcp", "1.0.0");
+    let _reg: status::Status = srv.register_tool_with_schema::[_AddInput](
+        "add",
+        "Add two numbers",
+        _handle_add,
+    );
+
+    // 1. Verify stdio newline-delimited framing + notification handling + schema rejection.
+    let stdio_in: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"add\",\"arguments\":{\"a\":\"not-a-number\"}}}\n";
+    let stdio_out: text::Text = srv.process_stdio_batch(stdio_in);
+    assert stdio_out.contains("-32602");
+    assert stdio_out.contains("schema validation failed");
+
+    // 2. Mount onto `vendor/http_server` and drive via `McpClient` over Streamable HTTP.
+    var router: http_server::Router = http_server::Router::new();
+    let _mt: status::Status = mount_streamable_http(router, "/mcp", #addr_of(srv));
+    guard let result::Result::Ok(listener) = net::TcpListener::bind("127.0.0.1", 0 as u16) else {
+        assert false;
+        return;
+    };
+    let port: u16 = listener.local_port();
+    guard let option::Option::Some(shutdown) = wake::new() else {
+        assert false;
+        return;
+    };
+    var srv_tasks: executor::TaskSet[bool] = executor::TaskSet[bool]::new();
+    let _sp: status::Status = srv_tasks.push(_run_mcp_http_srv(listener, #addr_of(router), shutdown.clone()));
+
+    let endpoint: text::Text = "http://127.0.0.1:${port}/mcp";
+    var client: McpClient = McpClient::new(endpoint.view());
+
+    guard let result::Result::Ok(init) = await client.initialize("test-client".to_text(), "0.1.0".to_text()) else {
+        assert false;
+        return;
+    };
+    assert init.server_info.name.equals("calc-mcp");
+    match client.session_id {
+        option::Option::Some(sid) => { assert sid.equals("cplus-mcp-session-1"); }
+        option::Option::None => { assert false; }
+    }
+
+    guard let result::Result::Ok(tools_res) = await client.list_tools() else {
+        assert false;
+        return;
+    };
+    assert tools_res.tools.count() == (1 as usize);
+    guard let option::Option::Some(t0) = tools_res.tools.at_ptr(0 as usize) else {
+        assert false;
+        return;
+    };
+    assert { (*t0).name.equals("add") };
+    let schema_json: text::Text = { (*t0).input_schema.to_text() };
+    assert schema_json.contains("\"Left operand\"");
+    assert schema_json.contains("\"integer\"");
+
+    guard let result::Result::Ok(call_res) = await client.call_tool::[_AddInput](
+        "add".to_text(),
+        _AddInput { a: 19 as i64, b: 23 as i64 },
+    ) else {
+        assert false;
+        return;
+    };
+    assert !call_res.is_error;
+    guard let option::Option::Some(c0) = call_res.content.at_ptr(0 as usize) else {
+        assert false;
+        return;
+    };
+    assert { (*c0).text.contains("42") };
+
+    shutdown.wake();
+    let _done: option::Option[bool] = await srv_tasks.next();
+}

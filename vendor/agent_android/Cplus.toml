@@ -2,6 +2,7 @@
 name    = "agent_android"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # The agent surface for facet's Android backend — the sibling of agent_appkit,
 # agent_uikit and agent_gtk, and the one that walks a different tree.

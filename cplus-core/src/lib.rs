@@ -15,6 +15,7 @@ pub mod ast;
 pub mod atomic;
 pub mod attrs;
 pub mod borrowck;
+pub mod codec_derive;
 pub mod codegen;
 pub mod diagnostics;
 pub mod docgen;

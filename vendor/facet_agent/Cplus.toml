@@ -2,6 +2,7 @@
 name    = "facet_agent"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # facet_agent — the agent serving surface. `import "facet_agent/agent"` and
 # call `agent::enable()` before `app.run`; the filename override picks

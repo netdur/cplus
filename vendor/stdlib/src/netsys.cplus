@@ -184,3 +184,50 @@ extern fn socketpair(domain: i32, ty: i32, proto: i32, fds: *i32) -> i32;
 fn socket_pair(fds: *i32) -> i32 {
     return { socketpair(1 as i32, 1 as i32, 0 as i32, fds) };
 }
+
+// ---- Track 3.1: DNS (getaddrinfo), IPv6 & non-blocking connect shims ----
+
+fn af_inet() -> i32 { return 2 as i32; }
+fn af_inet6() -> i32 { return 30 as i32; }
+fn sock_stream() -> i32 { return 1 as i32; }
+fn einprogress() -> i32 { return 36 as i32; }
+fn so_error() -> i32 { return 0x1007 as i32; }
+
+// Darwin sockaddr_in6 header: sin6_len = 28, sin6_family = AF_INET6 (30).
+fn sa6_family_byte0() -> u8 { return 28 as u8; }
+fn sa6_family_byte1() -> u8 { return 30 as u8; }
+
+// Extract sa_family from a sockaddr buffer (Darwin stores sin_len at [0], family at [1]).
+fn sockaddr_family(sa: *u8) -> i32 {
+    return { sa[1 as usize] as i32 };
+}
+
+// 64-bit Darwin `struct addrinfo` layout: size=48, ai_addr at 32, ai_next at 40.
+fn ai_struct_size() -> usize { return 48 as usize; }
+fn ai_addr_offset() -> usize { return 32 as usize; }
+fn ai_next_offset() -> usize { return 40 as usize; }
+
+extern fn getaddrinfo(node: *u8, service: *u8, hints: *u8, res: **u8) -> i32;
+extern fn freeaddrinfo(res: *u8);
+extern fn getsockname(fd: i32, addr: *u8, len: *u32) -> i32;
+extern fn getsockopt(fd: i32, level: i32, optname: i32, optval: *u8, optlen: *u32) -> i32;
+
+fn getaddrinfo_raw(node: *u8, service: *u8, hints: *u8, res: **u8) -> i32 {
+    return { getaddrinfo(node, service, hints, res) };
+}
+
+fn freeaddrinfo_raw(res: *u8) {
+    { freeaddrinfo(res); }
+}
+
+fn getsockname_fd(fd: i32, addr: *u8, len: *u32) -> i32 {
+    return { getsockname(fd, addr, len) };
+}
+
+fn get_so_error(fd: i32) -> i32 {
+    var err: i32 = 0 as i32;
+    var len: u32 = 4 as u32;
+    let rc: i32 = { getsockopt(fd, sol_socket(), so_error(), #addr_of(err) as *u8, #addr_of(len)) };
+    if rc != (0 as i32) { return errno(); }
+    return err;
+}

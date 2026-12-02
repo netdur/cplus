@@ -2,6 +2,7 @@
 name    = "biometrics"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # biometrics — ask the person to prove they are the owner of the device.
 #

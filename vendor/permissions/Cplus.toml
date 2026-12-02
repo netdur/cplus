@@ -2,6 +2,7 @@
 name    = "permissions"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # permissions — ask the platform for access, and know the answer without asking.
 #

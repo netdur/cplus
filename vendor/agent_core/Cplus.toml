@@ -2,6 +2,7 @@
 name    = "agent_core"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # agent_core — framework-agnostic agent UI surface (identity, auth, surface
 # outcomes, events, backend vtable). See docs/.

@@ -83,7 +83,7 @@ fn clock_monotonic() -> i32 { return 1 as i32; }
 // 112, not 96: the last three slots are the SPAWNED TABLE. Kept in step with
 // the Darwin reactor deliberately — the two files are separate implementations
 // of one contract, and `executor` calls the same names on both.
-fn header_bytes() -> usize { return 112 as usize; }
+fn header_bytes() -> usize { return 144 as usize; }
 // Scratch slot reused for the 12-byte epoll_event (register + wait). The
 // 32-byte allocation from the kqueue layout is kept so the state-block
 // offsets are byte-identical to reactor.cplus.
@@ -116,6 +116,11 @@ fn off_awaiter_hdls() -> usize { return 88 as usize; }
 fn off_n_spawned() -> usize { return 96 as usize; }
 fn off_cap_spawned() -> usize { return 100 as usize; }
 fn off_spawned_hdls() -> usize { return 104 as usize; }
+fn off_n_notifiers() -> usize { return 112 as usize; }
+fn off_cap_notifiers() -> usize { return 116 as usize; }
+fn off_notifier_hdls() -> usize { return 120 as usize; }
+fn off_notifier_cbs() -> usize { return 128 as usize; }
+fn off_notifier_ctxs() -> usize { return 136 as usize; }
 
 // Waiter-table filter tags. Internal markers only (NOT kernel values on
 // Linux): they let poll_one_event tell a read waiter from a write waiter
@@ -173,6 +178,16 @@ fn ensure() -> *u8 {
     { *cs_slot = 8 as i32; }
     let sh_slot: **u8 = { (state + off_spawned_hdls()) as **u8 };
     { *sh_slot = malloc((8 *% 8) as usize); }
+    let nn_slot: *i32 = { (state + off_n_notifiers()) as *i32 };
+    { *nn_slot = 0 as i32; }
+    let cn_slot: *i32 = { (state + off_cap_notifiers()) as *i32 };
+    { *cn_slot = 8 as i32; }
+    let nh_slot: **u8 = { (state + off_notifier_hdls()) as **u8 };
+    { *nh_slot = malloc((8 *% 8) as usize); }
+    let nc_slot: **u8 = { (state + off_notifier_cbs()) as **u8 };
+    { *nc_slot = malloc((8 *% 8) as usize); }
+    let nx_slot: **u8 = { (state + off_notifier_ctxs()) as **u8 };
+    { *nx_slot = malloc((8 *% 8) as usize); }
     { #reactor_set_state(state); }
     let _x: *u8 = null_p;
     return state;
@@ -378,16 +393,23 @@ fn drain_pending() -> i32 {
     if n == (0 as i32) { return 0; }
     let ph_slot: **u8 = { (state + off_pending_hdls()) as **u8 };
     let hdls: **u8 = { *ph_slot as **u8 };
-    { *np_slot = 0 as i32; }
+    let snap: **u8 = { malloc((n as usize) *% (8 as usize)) as **u8 };
     var i: i32 = 0;
     while i < n {
-        let hdl: *u8 = { *(hdls + (i as usize)) };
+        { *(snap + (i as usize)) = *(hdls + (i as usize)); }
+        i = i +% (1 as i32);
+    }
+    { *np_slot = 0 as i32; }
+    i = 0;
+    while i < n {
+        let hdl: *u8 = { *(snap + (i as usize)) };
         let done: i32 = { #coro_done(hdl) };
         if done == (0 as i32) {
             { #coro_resume(hdl); }
         }
         i = i +% (1 as i32);
     }
+    { free(snap as *u8); }
     return n;
 }
 
@@ -549,14 +571,74 @@ fn notify_completed(awaitee: *u8) {
     let ae_slot: **u8 = { (state + off_awaitee_hdls()) as **u8 };
     let ar_slot: **u8 = { (state + off_awaiter_hdls()) as **u8 };
     let n: i32 = { *na_slot };
+    if n > (0 as i32) {
+        let aes: **u8 = { *ae_slot as **u8 };
+        let ars: **u8 = { *ar_slot as **u8 };
+        var i: i32 = 0;
+        while i < n {
+            let cur_ae: *u8 = { *(aes + (i as usize)) };
+            if cur_ae == awaitee {
+                let awaiter: *u8 = { *(ars + (i as usize)) };
+                let last_i: i32 = n -% (1 as i32);
+                if i != last_i {
+                    let last_ae: *u8 = { *(aes + (last_i as usize)) };
+                    let last_ar: *u8 = { *(ars + (last_i as usize)) };
+                    { *(aes + (i as usize)) = last_ae; }
+                    { *(ars + (i as usize)) = last_ar; }
+                }
+                { *na_slot = last_i; }
+                enqueue_pending(awaiter);
+                break;
+            }
+            i = i +% (1 as i32);
+        }
+    }
+    _fire_notifiers(state, awaitee);
+}
+
+fn _fire_notifiers(state: *u8, awaitee: *u8) {
+    let nn_slot: *i32 = { (state + off_n_notifiers()) as *i32 };
+    var n: i32 = { *nn_slot };
     if n == (0 as i32) { return; }
-    let aes: **u8 = { *ae_slot as **u8 };
-    let ars: **u8 = { *ar_slot as **u8 };
+    let nh_slot: **u8 = { (state + off_notifier_hdls()) as **u8 };
+    let nc_slot: **u8 = { (state + off_notifier_cbs()) as **u8 };
+    let nx_slot: **u8 = { (state + off_notifier_ctxs()) as **u8 };
+    let hdls: **u8 = { *nh_slot as **u8 };
+    let cbs: *fn(*u8, *u8) = { *nc_slot as *fn(*u8, *u8) };
+    let ctxs: **u8 = { *nx_slot as **u8 };
     var i: i32 = 0;
     while i < n {
-        let cur_ae: *u8 = { *(aes + (i as usize)) };
-        if cur_ae == awaitee {
-            let awaiter: *u8 = { *(ars + (i as usize)) };
+        if { *(hdls + (i as usize)) } == awaitee {
+            let cb: fn(*u8, *u8) = { *(cbs + (i as usize)) };
+            let ctx: *u8 = { *(ctxs + (i as usize)) };
+            let last_i: i32 = n -% (1 as i32);
+            if i != last_i {
+                { *(hdls + (i as usize)) = *(hdls + (last_i as usize)); }
+                { *(cbs + (i as usize)) = *(cbs + (last_i as usize)); }
+                { *(ctxs + (i as usize)) = *(ctxs + (last_i as usize)); }
+            }
+            { *nn_slot = last_i; }
+            cb(awaitee, ctx);
+            return;
+        }
+        i = i +% (1 as i32);
+    }
+}
+
+fn unregister_awaiter_by_awaiter(awaiter: *u8) {
+    if ptr_is_null(awaiter) { return; }
+    let state: *u8 = { #reactor_get_state() };
+    if ptr_is_null(state) { return; }
+    let na_slot: *i32 = { (state + off_n_awaiters()) as *i32 };
+    let ae_slot: **u8 = { (state + off_awaitee_hdls()) as **u8 };
+    let ar_slot: **u8 = { (state + off_awaiter_hdls()) as **u8 };
+    let aes: **u8 = { *ae_slot as **u8 };
+    let ars: **u8 = { *ar_slot as **u8 };
+    var n: i32 = { *na_slot };
+    var i: i32 = 0;
+    while i < n {
+        let cur_ar: *u8 = { *(ars + (i as usize)) };
+        if cur_ar == awaiter {
             let last_i: i32 = n -% (1 as i32);
             if i != last_i {
                 let last_ae: *u8 = { *(aes + (last_i as usize)) };
@@ -564,12 +646,67 @@ fn notify_completed(awaitee: *u8) {
                 { *(aes + (i as usize)) = last_ae; }
                 { *(ars + (i as usize)) = last_ar; }
             }
-            { *na_slot = last_i; }
-            enqueue_pending(awaiter);
-            return;
+            n = last_i;
+        } else {
+            i = i +% (1 as i32);
         }
-        i = i +% (1 as i32);
     }
+    { *na_slot = n; }
+}
+
+fn register_notifier(awaitee: *u8, cb: fn(*u8, *u8), ctx: *u8) {
+    if ptr_is_null(awaitee) { return; }
+    let state: *u8 = ensure();
+    let nn_slot: *i32 = { (state + off_n_notifiers()) as *i32 };
+    let cn_slot: *i32 = { (state + off_cap_notifiers()) as *i32 };
+    let nh_slot: **u8 = { (state + off_notifier_hdls()) as **u8 };
+    let nc_slot: **u8 = { (state + off_notifier_cbs()) as **u8 };
+    let nx_slot: **u8 = { (state + off_notifier_ctxs()) as **u8 };
+    var n: i32 = { *nn_slot };
+    var cap: i32 = { *cn_slot };
+    if n == cap {
+        cap = cap *% (2 as i32);
+        { *nh_slot = realloc(*nh_slot, (cap *% 8) as usize); }
+        { *nc_slot = realloc(*nc_slot, (cap *% 8) as usize); }
+        { *nx_slot = realloc(*nx_slot, (cap *% 8) as usize); }
+        { *cn_slot = cap; }
+    }
+    let hdls: **u8 = { *nh_slot as **u8 };
+    let cbs: *fn(*u8, *u8) = { *nc_slot as *fn(*u8, *u8) };
+    let ctxs: **u8 = { *nx_slot as **u8 };
+    { *(hdls + (n as usize)) = awaitee; }
+    { *(cbs + (n as usize)) = cb; }
+    { *(ctxs + (n as usize)) = ctx; }
+    { *nn_slot = n +% (1 as i32); }
+}
+
+fn unregister_notifier(awaitee: *u8) {
+    if ptr_is_null(awaitee) { return; }
+    let state: *u8 = { #reactor_get_state() };
+    if ptr_is_null(state) { return; }
+    let nn_slot: *i32 = { (state + off_n_notifiers()) as *i32 };
+    let nh_slot: **u8 = { (state + off_notifier_hdls()) as **u8 };
+    let nc_slot: **u8 = { (state + off_notifier_cbs()) as **u8 };
+    let nx_slot: **u8 = { (state + off_notifier_ctxs()) as **u8 };
+    let hdls: **u8 = { *nh_slot as **u8 };
+    let cbs: *fn(*u8, *u8) = { *nc_slot as *fn(*u8, *u8) };
+    let ctxs: **u8 = { *nx_slot as **u8 };
+    var n: i32 = { *nn_slot };
+    var i: i32 = 0;
+    while i < n {
+        if { *(hdls + (i as usize)) } == awaitee {
+            let last_i: i32 = n -% (1 as i32);
+            if i != last_i {
+                { *(hdls + (i as usize)) = *(hdls + (last_i as usize)); }
+                { *(cbs + (i as usize)) = *(cbs + (last_i as usize)); }
+                { *(ctxs + (i as usize)) = *(ctxs + (last_i as usize)); }
+            }
+            n = last_i;
+        } else {
+            i = i +% (1 as i32);
+        }
+    }
+    { *nn_slot = n; }
 }
 
 // ---- the cancellation surface -----------------------------------------------
@@ -769,6 +906,9 @@ fn teardown() {
     { free(*((cur + off_awaitee_hdls()) as **u8)); }
     { free(*((cur + off_awaiter_hdls()) as **u8)); }
     { free(*((cur + off_spawned_hdls()) as **u8)); }
+    { free(*((cur + off_notifier_hdls()) as **u8)); }
+    { free(*((cur + off_notifier_cbs()) as **u8)); }
+    { free(*((cur + off_notifier_ctxs()) as **u8)); }
     { free(cur); }
     { #reactor_set_state(0 as *u8); }
 }

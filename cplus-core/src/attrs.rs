@@ -366,8 +366,41 @@ const KNOWN_ATTRS: &[AttrSpec] = &[
     AttrSpec {
         name: "lang",
         args: ArgsSpec::ExactlyOneStr,
-        // issue-06: `Option` is an enum, so the marker has to reach enums too.
-        targets: TARGET_STRUCT | TARGET_ENUM,
+        // issue-06: `Option` is an enum; `Encode`/`Decode`/`Schema` are
+        // interfaces, so `#[lang("...")]` reaches structs, enums, and interfaces.
+        targets: TARGET_STRUCT | TARGET_ENUM | TARGET_INTERFACE,
+        allow_duplicate: false,
+    },
+    // Codec & schema metadata attributes (zero-syntax-change derive surface
+    // for `Encode` / `Decode` / `Schema` — see plans/plan.codec-schema.md).
+    AttrSpec {
+        name: "rename",
+        args: ArgsSpec::ExactlyOneStr,
+        targets: TARGET_FIELD | TARGET_VARIANT,
+        allow_duplicate: false,
+    },
+    AttrSpec {
+        name: "skip",
+        args: ArgsSpec::None,
+        targets: TARGET_FIELD,
+        allow_duplicate: false,
+    },
+    AttrSpec {
+        name: "default",
+        args: ArgsSpec::None,
+        targets: TARGET_FIELD,
+        allow_duplicate: false,
+    },
+    AttrSpec {
+        name: "tag",
+        args: ArgsSpec::ExactlyOneStr,
+        targets: TARGET_ENUM,
+        allow_duplicate: false,
+    },
+    AttrSpec {
+        name: "doc",
+        args: ArgsSpec::ExactlyOneStr,
+        targets: TARGET_STRUCT | TARGET_ENUM | TARGET_FIELD | TARGET_VARIANT,
         allow_duplicate: false,
     },
     // OBS.1: `#[watch]` — field-write barrier. Every store to a field of
@@ -419,6 +452,11 @@ pub const LANG_ITEMS: &[&str] = &[
     "rc",
     "mutex_guard",
     "template",
+    "vec",
+    "string_map",
+    "encode",
+    "decode",
+    "schema",
 ];
 
 /// Single-file entry point. Mirrors `sema::check`.
@@ -770,6 +808,12 @@ impl Ctx {
                     if let [AttrArg::Str(v, _)] = attr.args.as_slice() {
                         if !LANG_ITEMS.contains(&v.as_str()) {
                             self.emit_unknown_lang_item(attr, v);
+                        } else {
+                            let is_iface_lang =
+                                matches!(v.as_str(), "encode" | "decode" | "schema");
+                            if (target == TARGET_INTERFACE) != is_iface_lang {
+                                self.emit_wrong_target(attr, spec, target_label);
+                            }
                         }
                     }
                 }

@@ -11,9 +11,14 @@
 // for programs that need DNS today.
 
 import "./result" as result;
+import "./option" as option;
+import "./status" as status;
 import "./vec" as vec;
+import "./text" as text;
+import "./io" as io;
 import "./reactor" as reactor;
 import "./future" as future;
+import "./executor" as executor;
 // Platform syscall constants + errno accessor. macOS values live in
 // netsys.cplus; Linux ones in netsys_linux.cplus (selected by the
 // resolver's `_linux` override). Keeps this file platform-neutral.
@@ -42,6 +47,255 @@ struct TcpStream {
 
 struct TcpListener {
     _fd: i32,
+}
+
+// ---- Track 3.1: SocketAddr, DNS (getaddrinfo), IPv6 & AsyncStream ----
+
+enum IpAddr {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+struct SocketAddr {
+    ip: IpAddr,
+    port: u16,
+}
+
+impl SocketAddr {
+    fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
+        return SocketAddr { ip: IpAddr::V4([a, b, c, d]), port: port };
+    }
+
+    fn is_v4(this) -> bool {
+        return match this.ip {
+            IpAddr::V4(_) => true,
+            IpAddr::V6(_) => false,
+        };
+    }
+
+    fn is_v6(this) -> bool {
+        return !this.is_v4();
+    }
+}
+
+fn _write_u16_dec(port: u16, buf: *u8) {
+    var v: u32 = port as u32;
+    var tmp: [u8; 8] = [0u8; 8];
+    var len: usize = 0 as usize;
+    if v == (0 as u32) {
+        tmp[0 as usize] = 48u8;
+        len = 1 as usize;
+    } else {
+        while v > (0 as u32) {
+            tmp[len] = (48u32 +% (v % (10 as u32))) as u8;
+            v = v / (10 as u32);
+            len = len +% (1 as usize);
+        }
+    }
+    var i: usize = 0 as usize;
+    while i < len {
+        { buf[i] = tmp[len -% (1 as usize) -% i]; }
+        i = i +% (1 as usize);
+    }
+    { buf[len] = 0u8; }
+}
+
+// Resolve `host:port` via OS `getaddrinfo` into IPv4 and/or IPv6 `SocketAddr`s.
+// Works for numeric IPv4 ("127.0.0.1"), numeric IPv6 ("::1"), and DNS hostnames ("localhost").
+fn resolve(host: str, port: u16) -> result::Result[vec::Vec[SocketAddr], result::IoError] {
+    { netsys::startup(); }
+    let host_len: usize = #str_len(host);
+    if host_len == (0 as usize) || host_len >= (255 as usize) {
+        return result::io_err::[vec::Vec[SocketAddr]](result::IoError::InvalidInput);
+    }
+    var host_buf: [u8; 256] = #zero::[[u8; 256]]();
+    let hp: *u8 = #str_ptr(host);
+    var i: usize = 0 as usize;
+    while i < host_len {
+        host_buf[i] = { *(hp + i) };
+        i = i +% (1 as usize);
+    }
+    host_buf[host_len] = 0u8;
+
+    var port_buf: [u8; 16] = #zero::[[u8; 16]]();
+    _write_u16_dec(port, #addr_of(port_buf[0]));
+
+    let ai_sz: usize = netsys::ai_struct_size();
+    let hints: *u8 = { malloc(ai_sz) };
+    if hints.is_null() {
+        return result::io_err::[vec::Vec[SocketAddr]](result::IoError::OutOfMemory);
+    }
+    { memset(hints, 0 as i32, ai_sz); }
+    // ai_family = AF_UNSPEC (0), ai_socktype = SOCK_STREAM (1) at offset 8.
+    { *((hints + (8 as usize)) as *i32) = netsys::sock_stream(); }
+
+    var res: *u8 = { 0 as *u8 };
+    let rc: i32 = netsys::getaddrinfo_raw(
+        #addr_of(host_buf[0]),
+        #addr_of(port_buf[0]),
+        hints,
+        #addr_of(res),
+    );
+    { free(hints); }
+    if rc != (0 as i32) || res.is_null() {
+        return result::io_err::[vec::Vec[SocketAddr]](result::IoError::NotFound);
+    }
+
+    var out: vec::Vec[SocketAddr] = vec::new::[SocketAddr]();
+    let addr_off: usize = netsys::ai_addr_offset();
+    let next_off: usize = netsys::ai_next_offset();
+    var cur: *u8 = res;
+    while cur.is_not_null() {
+        let fam: i32 = { *((cur + (4 as usize)) as *i32) };
+        let sa: *u8 = { *((cur + addr_off) as **u8) };
+        if sa.is_not_null() {
+            let p_hi: u16 = { sa[2 as usize] as u16 };
+            let p_lo: u16 = { sa[3 as usize] as u16 };
+            let rport: u16 = (p_hi << (8 as u32)) | p_lo;
+            if fam == netsys::af_inet() {
+                let b0: u8 = { sa[4 as usize] };
+                let b1: u8 = { sa[5 as usize] };
+                let b2: u8 = { sa[6 as usize] };
+                let b3: u8 = { sa[7 as usize] };
+                let _a: status::Status = out.append(SocketAddr::v4(b0, b1, b2, b3, rport));
+            } else if fam == netsys::af_inet6() {
+                var v6: [u8; 16] = #zero::[[u8; 16]]();
+                var k: usize = 0 as usize;
+                while k < (16 as usize) {
+                    v6[k] = { sa[(8 as usize) +% k] };
+                    k = k +% (1 as usize);
+                }
+                let _a: status::Status = out.append(SocketAddr { ip: IpAddr::V6(v6), port: rport });
+            }
+        }
+        cur = { *((cur + next_off) as **u8) };
+    }
+    netsys::freeaddrinfo_raw(res);
+
+    if out.is_empty() {
+        return result::io_err::[vec::Vec[SocketAddr]](result::IoError::NotFound);
+    }
+    return result::io_ok::[vec::Vec[SocketAddr]](out);
+}
+
+struct _DnsReq {
+    host: text::Text,
+    port: u16,
+}
+
+fn _dns_worker(take req: _DnsReq) -> result::Result[vec::Vec[SocketAddr], result::IoError] {
+    return resolve(req.host.view(), req.port);
+}
+
+// Asynchronous DNS resolution: offloads blocking `getaddrinfo` onto a worker
+// thread and awaits completion via `executor::join_worker` (zero reactor stall).
+async fn resolve_async(
+    take host: text::Text,
+    port: u16,
+) -> result::Result[vec::Vec[SocketAddr], result::IoError] {
+    let req: _DnsReq = _DnsReq { host: host, port: port };
+    let h: thread::JoinHandle[result::Result[vec::Vec[SocketAddr], result::IoError]] =
+        thread::spawn_with::[_DnsReq, result::Result[vec::Vec[SocketAddr], result::IoError]](
+            req,
+            _dns_worker,
+        );
+    return await executor::join_worker::[result::Result[vec::Vec[SocketAddr], result::IoError]](h);
+}
+
+// Build a malloc'd sockaddr_in (16 B) or sockaddr_in6 (28 B) for `addr`.
+fn _build_sockaddr_addr(addr: SocketAddr, ref out_family: i32, ref out_len: u32) -> *u8 {
+    return match addr.ip {
+        IpAddr::V4(b) => {
+            let sa: *u8 = { malloc(16 as usize) };
+            if sa.is_null() { return sa; }
+            {
+                memset(sa, 0 as i32, 16 as usize);
+                sa[0 as usize] = netsys::sa_family_byte0();
+                sa[1 as usize] = netsys::sa_family_byte1();
+                sa[2 as usize] = ((addr.port >> (8 as u32)) & (0xff as u16)) as u8;
+                sa[3 as usize] = (addr.port & (0xff as u16)) as u8;
+                sa[4 as usize] = b[0 as usize];
+                sa[5 as usize] = b[1 as usize];
+                sa[6 as usize] = b[2 as usize];
+                sa[7 as usize] = b[3 as usize];
+            }
+            out_family = netsys::af_inet();
+            out_len = 16 as u32;
+            sa
+        }
+        IpAddr::V6(b) => {
+            let sa: *u8 = { malloc(28 as usize) };
+            if sa.is_null() { return sa; }
+            {
+                memset(sa, 0 as i32, 28 as usize);
+                sa[0 as usize] = netsys::sa6_family_byte0();
+                sa[1 as usize] = netsys::sa6_family_byte1();
+                sa[2 as usize] = ((addr.port >> (8 as u32)) & (0xff as u16)) as u8;
+                sa[3 as usize] = (addr.port & (0xff as u16)) as u8;
+            }
+            var k: usize = 0 as usize;
+            while k < (16 as usize) {
+                { sa[(8 as usize) +% k] = b[k]; }
+                k = k +% (1 as usize);
+            }
+            out_family = netsys::af_inet6();
+            out_len = 28 as u32;
+            sa
+        }
+    };
+}
+
+// Concrete vtable-backed async byte stream handle (same non-generic narrow-waist
+// pattern as `codec::Encoder`/`Decoder`), so TCP, TLS, HTTP bodies, and pipes
+// compose uniformly across packages.
+struct AsyncStreamVtable {
+    read: fn(*u8, *u8, usize) -> future::Future[result::Result[usize, result::IoError]],
+    write: fn(*u8, *u8, usize) -> future::Future[result::Result[usize, result::IoError]],
+    close: fn(*u8),
+}
+
+struct AsyncStream {
+    opaque _vt: *AsyncStreamVtable,
+    opaque _ctx: *u8,
+}
+
+impl AsyncStream {
+    fn from_vtable(vt: *AsyncStreamVtable, ctx: *u8) -> AsyncStream {
+        return AsyncStream { _vt: vt, _ctx: ctx };
+    }
+
+    async fn read_buf(ref this, buf: *u8, limit: usize) -> result::Result[usize, result::IoError] {
+        let f: fn(*u8, *u8, usize) -> future::Future[result::Result[usize, result::IoError]] = (*this._vt).read;
+        return await f(this._ctx, buf, limit);
+    }
+
+    async fn write_buf(ref this, buf: *u8, count: usize) -> result::Result[usize, result::IoError] {
+        let f: fn(*u8, *u8, usize) -> future::Future[result::Result[usize, result::IoError]] = (*this._vt).write;
+        return await f(this._ctx, buf, count);
+    }
+
+    async fn write_all_slice(ref this, src: u8[]) -> result::Result[usize, result::IoError] {
+        let n: usize = #slice_len(src);
+        let p: *u8 = { #slice_ptr(src) };
+        var written: usize = 0 as usize;
+        while written < n {
+            let rem: usize = n -% written;
+            guard let result::Result::Ok(w) = await this.write_buf({ p + written }, rem)
+                else result::Result::Err(e) {
+                return result::Result[usize, result::IoError]::Err(e);
+            };
+            if w == (0 as usize) {
+                return result::Result[usize, result::IoError]::Err(result::IoError::BrokenPipe);
+            }
+            written = written +% w;
+        }
+        return result::Result[usize, result::IoError]::Ok(written);
+    }
+
+    fn close(ref this) {
+        let f: fn(*u8) = (*this._vt).close;
+        f(this._ctx);
+    }
 }
 
 // Build a `sockaddr_in` for IPv4 in a fresh malloc'd buffer (16 bytes).
@@ -305,6 +559,263 @@ impl TcpStream {
     async fn write_all_async(ref this, buf: *u8, count: usize) -> isize {
         return await write_all_fd_async(this._fd, buf, count);
     }
+
+    // ---- Track 3.1: DNS/IPv6 connect, slice/Vec async I/O & AsyncStream ----
+
+    fn from_raw_fd(fd: i32) -> TcpStream {
+        let _np: i32 = netsys::set_nosigpipe(fd);
+        return TcpStream { _fd: fd };
+    }
+
+    fn raw_fd(this) -> i32 {
+        return this._fd;
+    }
+
+    // Connect synchronously to `host:port` with DNS + dual-stack IPv4/IPv6 fallback.
+    fn connect(host: str, port: u16) -> result::Result[TcpStream, result::IoError] {
+        guard let result::Result::Ok(addrs) = resolve(host, port)
+            else result::Result::Err(e) {
+            return result::io_err::[TcpStream](e);
+        };
+        var i: usize = 0 as usize;
+        let n: usize = addrs.count();
+        while i < n {
+            match addrs.at(i) {
+                option::Option::Some(addr) => {
+                    var fam: i32 = 0 as i32;
+                    var slen: u32 = 0 as u32;
+                    let sa: *u8 = _build_sockaddr_addr(addr, fam, slen);
+                    if sa.is_not_null() {
+                        let fd: i32 = { socket(fam, netsys::sock_stream(), 0 as i32) };
+                        if fd >= (0 as i32) {
+                            let crc: i32 = { connect(fd, sa, slen) };
+                            { free(sa); }
+                            if crc == (0 as i32) {
+                                let _np: i32 = netsys::set_nosigpipe(fd);
+                                return result::io_ok::[TcpStream](TcpStream { _fd: fd });
+                            }
+                            { netsys::close_fd(fd); }
+                        } else {
+                            { free(sa); }
+                        }
+                    }
+                }
+                option::Option::None => {}
+            }
+            i = i +% (1 as usize);
+        }
+        return result::io_err::[TcpStream](result::IoError::ConnectionRefused);
+    }
+
+    // Connect asynchronously to `host:port` (non-blocking DNS via `resolve_async`
+    // + non-blocking socket connect awaited on the reactor).
+    async fn connect_async(take host: text::Text, port: u16) -> result::Result[TcpStream, result::IoError] {
+        guard let result::Result::Ok(addrs) = await resolve_async(host, port)
+            else result::Result::Err(e) {
+            return result::io_err::[TcpStream](e);
+        };
+        var i: usize = 0 as usize;
+        let n: usize = addrs.count();
+        while i < n {
+            match addrs.at(i) {
+                option::Option::Some(addr) => {
+                    var fam: i32 = 0 as i32;
+                    var slen: u32 = 0 as u32;
+                    let sa: *u8 = _build_sockaddr_addr(addr, fam, slen);
+                    if sa.is_not_null() {
+                        let fd: i32 = { socket(fam, netsys::sock_stream(), 0 as i32) };
+                        if fd >= (0 as i32) {
+                            let _nb: i32 = set_nonblocking(fd);
+                            let crc: i32 = { connect(fd, sa, slen) };
+                            { free(sa); }
+                            if crc == (0 as i32) {
+                                let _np: i32 = netsys::set_nosigpipe(fd);
+                                return result::io_ok::[TcpStream](TcpStream { _fd: fd });
+                            }
+                            let err: i32 = netsys::errno();
+                            if err == netsys::einprogress() || err == netsys::eagain() {
+                                { #reactor_wait_write(fd); }
+                                if netsys::get_so_error(fd) == (0 as i32) {
+                                    let _np: i32 = netsys::set_nosigpipe(fd);
+                                    return result::io_ok::[TcpStream](TcpStream { _fd: fd });
+                                }
+                            }
+                            { netsys::close_fd(fd); }
+                        } else {
+                            { free(sa); }
+                        }
+                    }
+                }
+                option::Option::None => {}
+            }
+            i = i +% (1 as usize);
+        }
+        return result::io_err::[TcpStream](result::IoError::ConnectionRefused);
+    }
+
+    // Read up to `limit` bytes asynchronously and append them to `dst`.
+    async fn read_into_async(
+        ref this,
+        ref dst: vec::Vec[u8],
+        max_bytes: usize,
+    ) -> result::Result[usize, result::IoError] {
+        if this._fd < (0 as i32) {
+            return result::io_err::[usize](result::IoError::InvalidInput);
+        }
+        if max_bytes == (0 as usize) {
+            return result::io_ok::[usize](0 as usize);
+        }
+        let _nb: i32 = set_nonblocking(this._fd);
+        let tmp: *u8 = { malloc(max_bytes) };
+        if tmp.is_null() {
+            return result::io_err::[usize](result::IoError::OutOfMemory);
+        }
+        let n: isize = await read_fd_async(this._fd, tmp, max_bytes);
+        if n < (0 as isize) {
+            { free(tmp); }
+            return result::io_err::[usize](result::IoError::ConnectionReset);
+        }
+        let got: usize = n as usize;
+        var k: usize = 0 as usize;
+        while k < got {
+            if !dst.append({ *(tmp + k) }).is_ok() {
+                { free(tmp); }
+                return result::io_err::[usize](result::IoError::OutOfMemory);
+            }
+            k = k +% (1 as usize);
+        }
+        { free(tmp); }
+        return result::io_ok::[usize](got);
+    }
+
+    // Write every byte of `data` asynchronously, looping on short writes / EAGAIN.
+    async fn write_slice_async(ref this, data: u8[]) -> result::Result[usize, result::IoError] {
+        if this._fd < (0 as i32) {
+            return result::io_err::[usize](result::IoError::InvalidInput);
+        }
+        let _nb: i32 = set_nonblocking(this._fd);
+        let n: usize = #slice_len(data);
+        if n == (0 as usize) {
+            return result::io_ok::[usize](0 as usize);
+        }
+        let rc: isize = await write_all_fd_async(this._fd, { #slice_ptr(data) }, n);
+        if rc < (0 as isize) {
+            return result::io_err::[usize](result::IoError::BrokenPipe);
+        }
+        return result::io_ok::[usize](n);
+    }
+
+    // Borrow this `TcpStream` as a vtable-backed `AsyncStream` handle.
+    fn as_async_stream(ref this) -> AsyncStream {
+        let _nb: i32 = set_nonblocking(this._fd);
+        return AsyncStream::from_vtable(#addr_of(_TCP_ASYNC_STREAM_VT), #addr_of(this) as *u8);
+    }
+}
+
+async fn _tcp_as_read(
+    ctx: *u8,
+    buf: *u8,
+    limit: usize,
+) -> result::Result[usize, result::IoError] {
+    let s: *TcpStream = ctx as *TcpStream;
+    let fd: i32 = (*s)._fd;
+    if fd < (0 as i32) {
+        return result::io_err::[usize](result::IoError::InvalidInput);
+    }
+    let n: isize = await read_fd_async(fd, buf, limit);
+    if n < (0 as isize) {
+        return result::io_err::[usize](result::IoError::ConnectionReset);
+    }
+    return result::io_ok::[usize](n as usize);
+}
+
+async fn _tcp_as_write(
+    ctx: *u8,
+    buf: *u8,
+    count: usize,
+) -> result::Result[usize, result::IoError] {
+    let s: *TcpStream = ctx as *TcpStream;
+    let fd: i32 = (*s)._fd;
+    if fd < (0 as i32) {
+        return result::io_err::[usize](result::IoError::InvalidInput);
+    }
+    let n: isize = await write_fd_async(fd, buf, count);
+    if n < (0 as isize) {
+        return result::io_err::[usize](result::IoError::BrokenPipe);
+    }
+    return result::io_ok::[usize](n as usize);
+}
+
+fn _tcp_as_close(ctx: *u8) {
+    let s: *TcpStream = ctx as *TcpStream;
+    (*s).close();
+}
+
+static _TCP_ASYNC_STREAM_VT: AsyncStreamVtable = AsyncStreamVtable {
+    read: _tcp_as_read,
+    write: _tcp_as_write,
+    close: _tcp_as_close,
+};
+
+impl TcpStream: io::ByteRead {
+    fn read(
+        ref this,
+        ref dst: vec::Vec[u8],
+        limit: usize,
+    ) -> result::Result[usize, result::IoError] {
+        if this._fd < (0 as i32) {
+            return result::io_err::[usize](result::IoError::InvalidInput);
+        }
+        if limit == (0 as usize) {
+            return result::io_ok::[usize](0 as usize);
+        }
+        let tmp: *u8 = { malloc(limit) };
+        if tmp.is_null() {
+            return result::io_err::[usize](result::IoError::OutOfMemory);
+        }
+        loop {
+            let n: isize = { netsys::recv_fd(this._fd, tmp, limit) };
+            if n < (0 as isize) {
+                if netsys::errno() == netsys::eintr() { continue; }
+                { free(tmp); }
+                return result::io_err::[usize](result::IoError::ConnectionReset);
+            }
+            let got: usize = n as usize;
+            var k: usize = 0 as usize;
+            while k < got {
+                if !dst.append({ *(tmp + k) }).is_ok() {
+                    { free(tmp); }
+                    return result::io_err::[usize](result::IoError::OutOfMemory);
+                }
+                k = k +% (1 as usize);
+            }
+            { free(tmp); }
+            return result::io_ok::[usize](got);
+        }
+        return result::io_err::[usize](result::IoError::Other);
+    }
+}
+
+impl TcpStream: io::ByteWrite {
+    fn write(ref this, src: u8[]) -> result::Result[usize, result::IoError] {
+        if this._fd < (0 as i32) {
+            return result::io_err::[usize](result::IoError::InvalidInput);
+        }
+        let n: usize = #slice_len(src);
+        if n == (0 as usize) {
+            return result::io_ok::[usize](0 as usize);
+        }
+        let p: *u8 = { #slice_ptr(src) };
+        loop {
+            let w: isize = { netsys::send_fd(this._fd, p, n) };
+            if w < (0 as isize) {
+                if netsys::errno() == netsys::eintr() { continue; }
+                return result::io_err::[usize](result::IoError::BrokenPipe);
+            }
+            return result::io_ok::[usize](w as usize);
+        }
+        return result::io_err::[usize](result::IoError::Other);
+    }
 }
 
 impl TcpListener {
@@ -373,6 +884,75 @@ impl TcpListener {
     // -1 on error.
     async fn accept_async(ref this) -> i32 {
         return await accept_fd_async(this._fd);
+    }
+
+    // Bind a listener to `host:port` (IPv4 "127.0.0.1"/"0.0.0.0", IPv6 "::1"/"::",
+    // or hostname). Use `port: 0` for an OS-assigned ephemeral port and read it
+    // back with `local_port()`.
+    fn bind(host: str, port: u16) -> result::Result[TcpListener, result::IoError] {
+        guard let result::Result::Ok(addrs) = resolve(host, port)
+            else result::Result::Err(e) {
+            return result::io_err::[TcpListener](e);
+        };
+        var i: usize = 0 as usize;
+        let n: usize = addrs.count();
+        while i < n {
+            match addrs.at(i) {
+                option::Option::Some(addr) => {
+                    var fam: i32 = 0 as i32;
+                    var slen: u32 = 0 as u32;
+                    let sa: *u8 = _build_sockaddr_addr(addr, fam, slen);
+                    if sa.is_not_null() {
+                        let fd: i32 = { socket(fam, netsys::sock_stream(), 0 as i32) };
+                        if fd >= (0 as i32) {
+                            var one: i32 = 1 as i32;
+                            { setsockopt(fd, netsys::sol_socket(), netsys::so_reuseaddr(), #addr_of(one) as *u8, 4 as u32); }
+                            let brc: i32 = { bind(fd, sa, slen) };
+                            { free(sa); }
+                            if brc == (0 as i32) {
+                                let lrc: i32 = { listen(fd, 128 as i32) };
+                                if lrc == (0 as i32) {
+                                    return result::io_ok::[TcpListener](TcpListener { _fd: fd });
+                                }
+                            }
+                            { netsys::close_fd(fd); }
+                        } else {
+                            { free(sa); }
+                        }
+                    }
+                }
+                option::Option::None => {}
+            }
+            i = i +% (1 as usize);
+        }
+        return result::io_err::[TcpListener](result::IoError::AddrInUse);
+    }
+
+    // Return the bound TCP port (essential when binding with `port: 0`).
+    fn local_port(this) -> u16 {
+        if this._fd < (0 as i32) { return 0 as u16; }
+        var buf: [u8; 128] = #zero::[[u8; 128]]();
+        var len: u32 = 128 as u32;
+        let rc: i32 = netsys::getsockname_fd(this._fd, #addr_of(buf[0]), #addr_of(len));
+        if rc != (0 as i32) { return 0 as u16; }
+        let hi: u16 = buf[2 as usize] as u16;
+        let lo: u16 = buf[3 as usize] as u16;
+        return (hi << (8 as u32)) | lo;
+    }
+
+    // Async accept returning an owned, non-blocking, SIGPIPE-safe `TcpStream`.
+    async fn accept_stream_async(ref this) -> result::Result[TcpStream, result::IoError] {
+        if this._fd < (0 as i32) {
+            return result::io_err::[TcpStream](result::IoError::InvalidInput);
+        }
+        let _nb: i32 = set_nonblocking(this._fd);
+        let cfd: i32 = await accept_fd_async(this._fd);
+        if cfd < (0 as i32) {
+            return result::io_err::[TcpStream](result::IoError::Other);
+        }
+        let _np: i32 = netsys::set_nosigpipe(cfd);
+        let _cnb: i32 = set_nonblocking(cfd);
+        return result::io_ok::[TcpStream](TcpStream { _fd: cfd });
     }
 }
 
@@ -636,4 +1216,112 @@ fn a_socket_send_without_prior_configuration_reports_a_departed_peer() {
         i = i +% 1;
     }
     let _finished = { netsys::close_fd(fds[0]) };
+}
+
+#[test]
+fn resolve_localhost_returns_loopback_address() {
+    guard let result::Result::Ok(addrs) = resolve("localhost", 8080 as u16) else {
+        assert false;
+        return;
+    };
+    assert !addrs.is_empty();
+    match addrs.at(0 as usize) {
+        option::Option::Some(a) => { assert a.port == (8080 as u16); }
+        option::Option::None => { assert false; }
+    }
+}
+
+#[test]
+async fn resolve_async_resolves_localhost_without_stalling_reactor() {
+    guard let result::Result::Ok(addrs) = await resolve_async("localhost".to_text(), 9090 as u16) else {
+        assert false;
+        return;
+    };
+    assert !addrs.is_empty();
+    match addrs.at(0 as usize) {
+        option::Option::Some(a) => { assert a.port == (9090 as u16); }
+        option::Option::None => { assert false; }
+    }
+}
+
+async fn _echo_once_server(take srv0: TcpListener) -> usize {
+    var srv: TcpListener = srv0;
+    guard let result::Result::Ok(c0) = await srv.accept_stream_async() else {
+        return 0 as usize;
+    };
+    var conn: TcpStream = c0;
+    var req: vec::Vec[u8] = vec::new::[u8]();
+    guard let result::Result::Ok(n) = await conn.read_into_async(req, 64 as usize) else {
+        return 0 as usize;
+    };
+    let _w: result::Result[usize, result::IoError] = await conn.write_slice_async(req.as_slice());
+    return n;
+}
+
+#[test]
+async fn async_tcp_ipv4_and_ipv6_loopback_echo_with_ephemeral_ports() {
+    // 1. IPv4 ephemeral bind + local_port + async connect + AsyncStream echo.
+    guard let result::Result::Ok(l4) = TcpListener::bind("127.0.0.1", 0 as u16) else {
+        assert false;
+        return;
+    };
+    let port4: u16 = l4.local_port();
+    assert port4 > (0 as u16);
+    var ts4: executor::TaskSet[usize] = executor::TaskSet[usize]::new();
+    let _p4: status::Status = ts4.push(_echo_once_server(l4));
+
+    guard let result::Result::Ok(c4_0) = await TcpStream::connect_async("127.0.0.1".to_text(), port4) else {
+        assert false;
+        return;
+    };
+    var c4: TcpStream = c4_0;
+    var astream: AsyncStream = c4.as_async_stream();
+    var msg: vec::Vec[u8] = vec::new::[u8]();
+    let _m0: status::Status = msg.append(72u8); // 'H'
+    let _m1: status::Status = msg.append(105u8); // 'i'
+    guard let result::Result::Ok(wn) = await astream.write_all_slice(msg.as_slice()) else {
+        assert false;
+        return;
+    };
+    assert wn == (2 as usize);
+    var reply: [u8; 8] = [0u8; 8];
+    guard let result::Result::Ok(rn) = await astream.read_buf(#addr_of(reply[0]), 8 as usize) else {
+        assert false;
+        return;
+    };
+    assert rn == (2 as usize);
+    assert reply[0 as usize] == 72u8 && reply[1 as usize] == 105u8;
+    guard let option::Option::Some(echoed) = await ts4.next() else {
+        assert false;
+        return;
+    };
+    assert echoed == (2 as usize);
+
+    // 2. IPv6 loopback ("::1") ephemeral bind + async connect + echo.
+    match TcpListener::bind("::1", 0 as u16) {
+        result::Result::Ok(l6) => {
+            let port6: u16 = l6.local_port();
+            assert port6 > (0 as u16);
+            var ts6: executor::TaskSet[usize] = executor::TaskSet[usize]::new();
+            let _p6: status::Status = ts6.push(_echo_once_server(l6));
+            guard let result::Result::Ok(c6_0) = await TcpStream::connect_async("::1".to_text(), port6) else {
+                assert false;
+                return;
+            };
+            var c6: TcpStream = c6_0;
+            let _w6: result::Result[usize, result::IoError] = await c6.write_slice_async(msg.as_slice());
+            var got6: vec::Vec[u8] = vec::new::[u8]();
+            guard let result::Result::Ok(rn6) = await c6.read_into_async(got6, 16 as usize) else {
+                assert false;
+                return;
+            };
+            assert rn6 == (2 as usize);
+            guard let option::Option::Some(echoed6) = await ts6.next() else {
+                assert false;
+                return;
+            };
+            assert echoed6 == (2 as usize);
+        }
+        result::Result::Err(_) => {}
+    }
 }

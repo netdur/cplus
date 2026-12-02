@@ -10,6 +10,9 @@
 // a real time-source read, and nothing here needs that to report milliseconds.
 
 extern fn GetSystemTimeAsFileTime(ft: *u8);
+extern fn GetTickCount64() -> u64;
+extern fn QueryPerformanceCounter(count: *u8) -> i32;
+extern fn QueryPerformanceFrequency(freq: *u8) -> i32;
 
 // FILETIME counts 100-nanosecond intervals since 1601-01-01 UTC. The Unix
 // epoch is 11644473600 seconds later, which is 116444736000000000 of those
@@ -30,4 +33,24 @@ fn now_millis_raw() -> i64 {
     if ft < _epoch_delta_100ns() { return (0 - 1) as i64; }
     let since_epoch: u64 = ft -% _epoch_delta_100ns();
     return (since_epoch / (10000 as u64)) as i64;
+}
+
+// Monotonic nanoseconds via QueryPerformanceCounter. Split into whole seconds
+// plus remainder before multiplying by 1e9 so long uptimes do not overflow i64.
+fn monotonic_nanos_raw() -> i64 {
+    var count: i64 = 0 as i64;
+    var freq: i64 = 0 as i64;
+    let ok_f: i32 = { QueryPerformanceFrequency(#addr_of(freq) as *u8) };
+    if ok_f == (0 as i32) || freq <= (0 as i64) { return (0 - 1) as i64; }
+    let ok_c: i32 = { QueryPerformanceCounter(#addr_of(count) as *u8) };
+    if ok_c == (0 as i32) || count < (0 as i64) { return (0 - 1) as i64; }
+    let secs: i64 = count / freq;
+    let rem: i64 = count % freq;
+    return (secs * (1000000000 as i64)) + ((rem * (1000000000 as i64)) / freq);
+}
+
+// Monotonic milliseconds via GetTickCount64 — lock-free shared-page read,
+// monotonic across wall-clock adjustments.
+fn monotonic_millis_raw() -> i64 {
+    return { GetTickCount64() } as i64;
 }

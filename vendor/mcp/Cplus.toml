@@ -1,0 +1,20 @@
+[package]
+name    = "mcp"
+version = "0.1.0"
+edition = "2026"
+license = "MIT"
+
+[dependencies]
+stdlib      = "*"
+json        = "*"
+http        = "*"
+http_server = "*"
+
+[macos.dependencies]
+objc = "*"
+
+[ios.dependencies]
+objc = "*"
+
+[android.dependencies]
+jni = "*"

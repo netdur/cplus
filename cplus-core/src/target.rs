@@ -310,7 +310,7 @@ pub const ESP32_XTENSA: TargetSpec = TargetSpec {
     // `vendor/espidf` covers the embedded equivalents (timer, task sleep,
     // console).
     unsupported_stdlib: &[
-        "thread", "mutex", "channel", "env", "net", "netsys", "reactor", "executor", "time", "fs",
+        "thread", "mutex", "channel", "env", "net", "netsys", "reactor", "wake", "executor", "time", "fs",
         // ... and every stdlib module that reaches one of those through a
         // relative import, because the resolver's gate sees only absolute
         // `stdlib/<module>` imports: `future` (reactor, thread), `date`
@@ -347,7 +347,7 @@ pub const ESP32C3_RISCV32: TargetSpec = TargetSpec {
     extra_clang_args: &["-march=rv32imc_zicsr_zifencei", "-mabi=ilp32"],
     min_os_default: None,
     unsupported_stdlib: &[
-        "thread", "mutex", "channel", "env", "net", "netsys", "reactor", "executor", "time", "fs",
+        "thread", "mutex", "channel", "env", "net", "netsys", "reactor", "wake", "executor", "time", "fs",
         // ... and every stdlib module that reaches one of those through a
         // relative import, because the resolver's gate sees only absolute
         // `stdlib/<module>` imports: `future` (reactor, thread), `date`
@@ -390,7 +390,7 @@ pub const WASM32: TargetSpec = TargetSpec {
     // `import` outright today, so this list is informational for when the
     // virtual-FS stdlib lands.
     unsupported_stdlib: &[
-        "thread", "mutex", "channel", "env", "net", "netsys", "reactor", "executor", "time", "fs",
+        "thread", "mutex", "channel", "env", "net", "netsys", "reactor", "wake", "executor", "time", "fs",
         // ... and every stdlib module that reaches one of those through a
         // relative import, because the resolver's gate sees only absolute
         // `stdlib/<module>` imports: `future` (reactor, thread), `date`

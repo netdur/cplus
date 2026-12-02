@@ -2,6 +2,7 @@
 name    = "haptics"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # haptics — the small physical taps a UI makes.
 #

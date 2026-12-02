@@ -2,6 +2,7 @@
 name    = "securestore"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # securestore — small secrets, at rest, under the platform's own key material.
 #

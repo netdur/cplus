@@ -5,6 +5,7 @@
 // `sqlite/raw` for advanced use.
 
 import "./raw" as raw;
+import "stdlib/codec" as codec;
 import "stdlib/option" as option;
 import "stdlib/result" as result;
 import "stdlib/status" as status;
@@ -426,6 +427,239 @@ impl Statement {
     }
 }
 
+// ---- Typed Row Decoding (`stdlib/codec` backend) -------------------------
+
+struct _RowDecState {
+    opaque stmt: *Statement,
+    col_count: i32,
+    next_col: i32,
+    cur_col: i32,
+    in_map: bool,
+}
+
+fn _sq_err(code: codec::DecodeErrorCode, msg: str) -> codec::DecodeError {
+    return codec::DecodeError::new(code, msg);
+}
+
+fn _sq_has_col(st: *_RowDecState) -> bool {
+    return (*st).in_map && (*st).cur_col >= (0 as i32) && (*st).cur_col < (*st).col_count;
+}
+
+fn _sq_is_null(ctx: *u8) -> bool {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) { return false; }
+    return (*(*st).stmt).column_is_null((*st).cur_col);
+}
+
+fn _sq_is_str(ctx: *u8) -> bool {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) { return false; }
+    return match (*(*st).stmt).column_type((*st).cur_col) {
+        ColumnType::Text => true,
+        _ => false,
+    };
+}
+
+fn _sq_read_null(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) {
+        return result::Result[bool, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "no active SQLite column")
+        );
+    }
+    if (*(*st).stmt).column_is_null((*st).cur_col) {
+        return result::Result[bool, codec::DecodeError]::Ok(true);
+    }
+    return result::Result[bool, codec::DecodeError]::Err(
+        _sq_err(codec::DecodeErrorCode::UnexpectedType, "expected SQL NULL")
+    );
+}
+
+fn _sq_read_bool(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) {
+        return result::Result[bool, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "no active SQLite column")
+        );
+    }
+    return match (*(*st).stmt).column_type((*st).cur_col) {
+        ColumnType::Integer => result::Result[bool, codec::DecodeError]::Ok(
+            (*(*st).stmt).column_i64((*st).cur_col) != (0 as i64)
+        ),
+        _ => result::Result[bool, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "expected INTEGER column for bool")
+        ),
+    };
+}
+
+fn _sq_read_i64(ctx: *u8) -> result::Result[i64, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) {
+        return result::Result[i64, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "no active SQLite column")
+        );
+    }
+    return match (*(*st).stmt).column_type((*st).cur_col) {
+        ColumnType::Integer => result::Result[i64, codec::DecodeError]::Ok(
+            (*(*st).stmt).column_i64((*st).cur_col)
+        ),
+        _ => result::Result[i64, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "expected INTEGER column")
+        ),
+    };
+}
+
+fn _sq_read_u64(ctx: *u8) -> result::Result[u64, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) {
+        return result::Result[u64, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "no active SQLite column")
+        );
+    }
+    return match (*(*st).stmt).column_type((*st).cur_col) {
+        ColumnType::Integer => {
+            let v: i64 = (*(*st).stmt).column_i64((*st).cur_col);
+            if v < (0 as i64) {
+                return result::Result[u64, codec::DecodeError]::Err(
+                    _sq_err(codec::DecodeErrorCode::Overflow, "negative INTEGER for unsigned column")
+                );
+            }
+            return result::Result[u64, codec::DecodeError]::Ok(v as u64);
+        }
+        _ => result::Result[u64, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "expected INTEGER column")
+        ),
+    };
+}
+
+fn _sq_read_f64(ctx: *u8) -> result::Result[f64, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) {
+        return result::Result[f64, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "no active SQLite column")
+        );
+    }
+    return match (*(*st).stmt).column_type((*st).cur_col) {
+        ColumnType::Float => result::Result[f64, codec::DecodeError]::Ok(
+            (*(*st).stmt).column_f64((*st).cur_col)
+        ),
+        ColumnType::Integer => result::Result[f64, codec::DecodeError]::Ok(
+            (*(*st).stmt).column_f64((*st).cur_col)
+        ),
+        _ => result::Result[f64, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "expected REAL/INTEGER column")
+        ),
+    };
+}
+
+fn _sq_read_text(ctx: *u8) -> result::Result[text::Text, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !_sq_has_col(st) {
+        return result::Result[text::Text, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "no active SQLite column")
+        );
+    }
+    return match (*(*st).stmt).column_type((*st).cur_col) {
+        ColumnType::Text => match (*(*st).stmt).column_text((*st).cur_col) {
+            option::Option::Some(t) => result::Result[text::Text, codec::DecodeError]::Ok(t),
+            option::Option::None => result::Result[text::Text, codec::DecodeError]::Ok(text::new()),
+        },
+        _ => result::Result[text::Text, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "expected TEXT column")
+        ),
+    };
+}
+
+fn _sq_begin_seq(_ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    return result::Result[bool, codec::DecodeError]::Err(
+        _sq_err(codec::DecodeErrorCode::UnexpectedType, "SQLite row does not support nested sequences")
+    );
+}
+
+fn _sq_has_next_seq(_ctx: *u8) -> bool { return false; }
+
+fn _sq_end_seq(_ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    return result::Result[bool, codec::DecodeError]::Err(
+        _sq_err(codec::DecodeErrorCode::UnexpectedType, "SQLite row does not support nested sequences")
+    );
+}
+
+fn _sq_begin_map(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if (*st).in_map {
+        return result::Result[bool, codec::DecodeError]::Err(
+            _sq_err(codec::DecodeErrorCode::UnexpectedType, "SQLite row does not support nested maps")
+        );
+    }
+    (*st).in_map = true;
+    (*st).next_col = 0 as i32;
+    (*st).cur_col = (0 as i32) -% (1 as i32);
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+fn _sq_next_key(ctx: *u8) -> result::Result[option::Option[text::Text], codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    if !(*st).in_map || (*st).next_col >= (*st).col_count {
+        return result::Result[option::Option[text::Text], codec::DecodeError]::Ok(
+            option::Option[text::Text]::None
+        );
+    }
+    (*st).cur_col = (*st).next_col;
+    (*st).next_col = (*st).next_col +% (1 as i32);
+    let name: text::Text = match (*(*st).stmt).column_name((*st).cur_col) {
+        option::Option::Some(t) => t,
+        option::Option::None => text::new(),
+    };
+    return result::Result[option::Option[text::Text], codec::DecodeError]::Ok(
+        option::Option[text::Text]::Some(name)
+    );
+}
+
+fn _sq_skip_value(_ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+fn _sq_end_map(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_RowDecState = ctx as *_RowDecState;
+    (*st).in_map = false;
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+static _SQLITE_ROW_DECODER_VT: codec::DecoderVtable = codec::DecoderVtable {
+    is_null: _sq_is_null,
+    is_str: _sq_is_str,
+    read_null: _sq_read_null,
+    read_bool: _sq_read_bool,
+    read_i64: _sq_read_i64,
+    read_u64: _sq_read_u64,
+    read_f64: _sq_read_f64,
+    read_text: _sq_read_text,
+    begin_seq: _sq_begin_seq,
+    has_next_seq: _sq_has_next_seq,
+    end_seq: _sq_end_seq,
+    begin_map: _sq_begin_map,
+    next_key: _sq_next_key,
+    skip_value: _sq_skip_value,
+    end_map: _sq_end_map,
+};
+
+// Decode the current row of a stepped `Statement` into any `T: codec::Decode`
+// struct by matching SQL column names to struct field (or `#[rename]`) names.
+fn decode_row[T: codec::Decode](stmt: Statement) -> result::Result[T, codec::DecodeError] {
+    var st: _RowDecState = _RowDecState {
+        stmt: #addr_of(stmt),
+        col_count: stmt.column_count(),
+        next_col: 0 as i32,
+        cur_col: (0 as i32) -% (1 as i32),
+        in_map: false,
+    };
+    var dec: codec::Decoder = codec::Decoder::from_vtable(
+        #addr_of(_SQLITE_ROW_DECODER_VT),
+        #addr_of(st) as *u8,
+    );
+    return T::decode(dec);
+}
+
 // ---- Tests ---------------------------------------------------------------
 
 #[test]
@@ -679,4 +913,71 @@ fn test_exec_calls_the_typed_callback_per_row() {
     assert rc == ok_code();
     assert sum == (7 as i32);
     return;
+}
+
+struct _TestSqlUser {
+    id: i64,
+    #[rename("full_name")]
+    name: text::Text,
+    score: f64,
+    active: bool,
+    bio: option::Option[text::Text],
+    #[default]
+    visits: i64,
+}
+impl _TestSqlUser: codec::Decode {}
+
+#[test]
+fn test_decode_row_maps_columns_into_derived_struct() {
+    guard let result::Result[Connection, Error]::Ok(db0) = Connection::open_memory() else {
+        assert false;
+        return;
+    };
+    var db: Connection = db0;
+    expect_execute_ok(db.execute(
+        "CREATE TABLE users(id INTEGER, full_name TEXT, score REAL, active INTEGER, bio TEXT, extra TEXT)"
+    ));
+    expect_execute_ok(db.execute(
+        "INSERT INTO users VALUES (1, 'Ada Lovelace', 98.5, 1, 'Pioneer', 'ignored')"
+    ));
+    expect_execute_ok(db.execute(
+        "INSERT INTO users VALUES (2, 'Grace Hopper', 99.0, 0, NULL, 'ignored')"
+    ));
+
+    guard let result::Result[Statement, Error]::Ok(q0) =
+        db.prepare("SELECT id, full_name, score, active, bio, extra FROM users ORDER BY id") else {
+        assert false;
+        return;
+    };
+    var q: Statement = q0;
+
+    expect_step_row(q.step());
+    guard let result::Result::Ok(u1) = decode_row::[_TestSqlUser](q) else {
+        assert false;
+        return;
+    };
+    assert u1.id == (1 as i64);
+    assert u1.name.equals("Ada Lovelace");
+    assert u1.score > 98.0f64;
+    assert u1.active;
+    assert u1.visits == (0 as i64);
+    match u1.bio {
+        option::Option::Some(b) => { assert b.equals("Pioneer"); }
+        option::Option::None => { assert false; }
+    }
+
+    expect_step_row(q.step());
+    guard let result::Result::Ok(u2) = decode_row::[_TestSqlUser](q) else {
+        assert false;
+        return;
+    };
+    assert u2.id == (2 as i64);
+    assert u2.name.equals("Grace Hopper");
+    assert !u2.active;
+    match u2.bio {
+        option::Option::Some(_) => { assert false; }
+        option::Option::None => {}
+    }
+
+    expect_step_done(q.step());
 }

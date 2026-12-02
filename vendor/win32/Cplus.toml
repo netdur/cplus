@@ -2,6 +2,7 @@
 name    = "win32"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # C+ bindings for the native Win32 GUI API — the Windows counterpart to
 # `vendor/appkit` (macOS) and `vendor/gtk` (Linux). Unlike GTK, this needs

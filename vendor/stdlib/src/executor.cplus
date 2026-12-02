@@ -25,6 +25,12 @@ import "./status" as status;
 import "./sync_sys" as sync_sys;
 import "./vec" as vec;
 import "./result" as result;
+import "./wake" as wake;
+
+extern fn malloc(n: usize) -> *u8;
+extern fn realloc(p: *u8, n: usize) -> *u8;
+extern fn free(p: *u8);
+extern fn memmove(dst: *u8, src: *u8, n: usize) -> *u8;
 
 // The drive loops — `Future::wait` (intrinsic IR) and `future::wait_or_cancel`
 // (its surface-C+ twin, joined to the cancellation protocol) — live in
@@ -49,26 +55,30 @@ async fn _tick() {
 // one already has rather than inventing one.
 //
 // `timeout` is SECONDS, and anything <= 0 means "no deadline" — today's
-// behaviour, and the default, so no existing call changes. It is a wall-clock
-// deadline (`time::now_millis`): stdlib has no monotonic clock, so a system
-// clock stepped BACKWARDS by NTP defers the expiry rather than firing it early.
-// Recorded rather than hidden; a monotonic read is the refinement, not a
-// different design.
-//
-// Before this, an async caller wanting "this, or give up after two seconds" had
-// to build it from a timer future and a race — and there is no `select`/`race`
-// either, so what it actually wrote was a poll loop with a sleep in it.
+// behaviour, and the default, so no existing call changes. Uses the monotonic
+// clock (`time::monotonic_millis`) so NTP or wall-clock steps never shift an
+// active deadline.
 fn _deadline_from(timeout: f64) -> i64 {
     if timeout <= 0.0f64 { return 0 as i64; }
-    return time::now_millis() +% { (timeout * 1000.0f64) as i64 };
+    let add: i64 = { (timeout * 1000.0f64) as i64 };
+    return time::monotonic_millis() +% add;
 }
 
 fn _expired(deadline: i64) -> bool {
     if deadline == (0 as i64) { return false; }
-    return time::now_millis() > deadline;
+    return time::monotonic_millis() >= deadline;
+}
+
+fn _remaining_ms(deadline: i64) -> u64 {
+    let now: i64 = time::monotonic_millis();
+    if now >= deadline { return 0 as u64; }
+    return (deadline - now) as u64;
 }
 
 // Await a worker thread's result, optionally giving up after `timeout` seconds.
+//
+// Event-driven via `wake::WakeSignal` attached to the worker trampoline's
+// exit hook (`ctx + 56`): zero timer polling while the worker runs.
 //
 // GIVING UP CANCELS AND STILL JOINS, which is why this can keep returning `O`
 // rather than growing an Option. A cancelled worker's `join` returns its value
@@ -77,8 +87,7 @@ fn _expired(deadline: i64) -> bool {
 // notice, which is the only way to get the value out at all. A worker that
 // never checks `thread::cancelled()` and never returns will still be waited
 // for: this is a deadline on the ASKING, not a kill.
-async fn join_worker[O: Send](take h: thread::JoinHandle[O], timeout: f64 = 0.0f64) -> O {
-    let deadline: i64 = _deadline_from(timeout);
+async fn _join_worker_poll[O: Send](take h: thread::JoinHandle[O], deadline: i64) -> O {
     var asked: bool = false;
     loop {
         if h.is_finished() { return h.join(); }
@@ -90,15 +99,8 @@ async fn join_worker[O: Send](take h: thread::JoinHandle[O], timeout: f64 = 0.0f
     }
 }
 
-// Async channel receive: poll `try_receive` on the timer quantum instead of
-// parking the executor thread in the channel's condvar, and surface THIS
-// task's cancellation as `ReceiveResult::Cancelled` — the same vocabulary
-// the blocking `receive` uses for a cancelled thread. Buffered data still
-// wins over cancellation.
-async fn receive_or_cancel[T: Send](take ch: channel::Channel[T],
-                                    timeout: f64 = 0.0f64)
+async fn _receive_or_cancel_poll[T: Send](take ch: channel::Channel[T], deadline: i64)
         -> channel::ReceiveResult[T] {
-    let deadline: i64 = _deadline_from(timeout);
     loop {
         match ch.try_receive() {
             channel::TryReceiveResult::Value(v) => {
@@ -108,22 +110,368 @@ async fn receive_or_cancel[T: Send](take ch: channel::Channel[T],
                 return channel::ReceiveResult[T]::Closed;
             }
             channel::TryReceiveResult::Empty => {
-                if thread::cancelled() {
-                    return channel::ReceiveResult[T]::Cancelled;
-                }
-                // AN EXPIRY IS `Cancelled`, the variant this already answers
-                // with, because from the caller's side the two are the same
-                // fact: no value, and none coming. A third variant would make
-                // every `match` here grow an arm to say the same thing.
-                //
-                // CHECKED AFTER `try_receive`, so buffered data still wins over
-                // an expiry exactly as it wins over a cancellation.
-                if _expired(deadline) {
+                if thread::cancelled() || _expired(deadline) {
                     return channel::ReceiveResult[T]::Cancelled;
                 }
             }
         }
         await _tick();
+    }
+}
+
+async fn join_worker[O: Send](take h: thread::JoinHandle[O], timeout: f64 = 0.0f64) -> O {
+    if h.is_finished() { return h.join(); }
+    let deadline: i64 = _deadline_from(timeout);
+    var asked: bool = false;
+    guard let option::Option::Some(sig) = wake::new() else {
+        return await _join_worker_poll::[O](h, deadline);
+    };
+    // Transfer one ref to the worker trampoline; if the worker already
+    // finished (attach returns false), release that ref immediately.
+    let raw: *u8 = sig.raw_ctrl();
+    wake::retain_raw(raw);
+    let attached: bool = h.attach_wake_raw(raw);
+    if !attached {
+        wake::release_raw(raw);
+    }
+    loop {
+        sig.clear();
+        if h.is_finished() { return h.join(); }
+        if !asked && _expired(deadline) {
+            h.cancel();
+            asked = true;
+        }
+        if !attached {
+            await _tick();
+        } else if deadline == (0 as i64) || asked {
+            await sig.wait();
+        } else {
+            let rem: u64 = _remaining_ms(deadline);
+            if rem == (0 as u64) {
+                h.cancel();
+                asked = true;
+            } else {
+                let _done: bool = await future::wait_with_timeout_ms(sig.wait(), milliseconds: rem);
+            }
+        }
+    }
+}
+
+// Async channel receive: event-driven via the channel's lazy `WakeSignal`
+// (woken immediately by `Channel::send` / `Channel::close` without timer
+// polling), surfacing THIS task's cancellation or deadline expiry as
+// `ReceiveResult::Cancelled`. Buffered data still wins over cancellation.
+async fn receive_or_cancel[T: Send](take ch: channel::Channel[T],
+                                    timeout: f64 = 0.0f64)
+        -> channel::ReceiveResult[T] {
+    // Fast path: return buffered data or Closed without allocating a WakeSignal.
+    match ch.try_receive() {
+        channel::TryReceiveResult::Value(v) => {
+            return channel::ReceiveResult[T]::Value(v);
+        }
+        channel::TryReceiveResult::Closed => {
+            return channel::ReceiveResult[T]::Closed;
+        }
+        channel::TryReceiveResult::Empty => {}
+    }
+    let deadline: i64 = _deadline_from(timeout);
+    if thread::cancelled() || _expired(deadline) {
+        return channel::ReceiveResult[T]::Cancelled;
+    }
+    guard let option::Option::Some(sig) = ch.wake_signal() else {
+        return await _receive_or_cancel_poll::[T](ch, deadline);
+    };
+    loop {
+        sig.clear();
+        match ch.try_receive() {
+            channel::TryReceiveResult::Value(v) => {
+                return channel::ReceiveResult[T]::Value(v);
+            }
+            channel::TryReceiveResult::Closed => {
+                return channel::ReceiveResult[T]::Closed;
+            }
+            channel::TryReceiveResult::Empty => {
+                if thread::cancelled() || _expired(deadline) {
+                    return channel::ReceiveResult[T]::Cancelled;
+                }
+            }
+        }
+        if deadline == (0 as i64) {
+            if thread::has_cancel_slot() {
+                // Driven via non-cancellable `wait()` on a spawned worker:
+                // still wakes in microseconds on `send`/`close`, while bounding
+                // how long an idle receive waits before observing `h.cancel()`.
+                let _done: bool = await future::wait_with_timeout_ms(sig.wait(), milliseconds: 10 as u64);
+            } else {
+                await sig.wait();
+            }
+        } else {
+            let rem: u64 = _remaining_ms(deadline);
+            if rem == (0 as u64) {
+                // Re-check once after expiry so buffered data wins.
+                match ch.try_receive() {
+                    channel::TryReceiveResult::Value(v) => {
+                        return channel::ReceiveResult[T]::Value(v);
+                    }
+                    channel::TryReceiveResult::Closed => {
+                        return channel::ReceiveResult[T]::Closed;
+                    }
+                    channel::TryReceiveResult::Empty => {
+                        return channel::ReceiveResult[T]::Cancelled;
+                    }
+                }
+            }
+            let _done: bool = await future::wait_with_timeout_ms(sig.wait(), milliseconds: rem);
+        }
+    }
+}
+
+// ── dynamic task set (`TaskSet[T]`, `FuturesUnordered` equivalent) ──
+//
+// Owns a dynamic set of concurrent `Future[T]` tasks on the current thread's
+// reactor and yields results in **completion order** via `await set.next()`.
+// New tasks may be pushed at any time — including mid-loop while draining —
+// and dropping the `TaskSet` cancels and drops every remaining in-flight task.
+//
+// Control block layout (64 bytes, single-threaded — bound to this reactor):
+//   0..8    waiter_hdl   *u8    (currently suspended `next()` coroutine, or null)
+//   8..16   ready_hdls   **u8   (FIFO queue of completed task handles)
+//   16..24  ready_head   usize
+//   24..32  ready_tail   usize
+//   32..40  cap_ready    usize
+//   40..48  live_hdls    **u8   (all currently owned task handles)
+//   48..56  n_live       usize
+//   56..64  cap_live     usize
+
+fn _ts_off_waiter() -> usize { return 0 as usize; }
+fn _ts_off_ready_hdls() -> usize { return 8 as usize; }
+fn _ts_off_ready_head() -> usize { return 16 as usize; }
+fn _ts_off_ready_tail() -> usize { return 24 as usize; }
+fn _ts_off_cap_ready() -> usize { return 32 as usize; }
+fn _ts_off_live_hdls() -> usize { return 40 as usize; }
+fn _ts_off_n_live() -> usize { return 48 as usize; }
+fn _ts_off_cap_live() -> usize { return 56 as usize; }
+fn _ts_ctrl_bytes() -> usize { return 64 as usize; }
+
+fn _ts_push_ready(ctrl: *u8, hdl: *u8) {
+    let hdls_slot: **u8 = { (ctrl + _ts_off_ready_hdls()) as **u8 };
+    let head_slot: *usize = { (ctrl + _ts_off_ready_head()) as *usize };
+    let tail_slot: *usize = { (ctrl + _ts_off_ready_tail()) as *usize };
+    let cap_slot: *usize = { (ctrl + _ts_off_cap_ready()) as *usize };
+    var head: usize = { *head_slot };
+    var tail: usize = { *tail_slot };
+    var cap: usize = { *cap_slot };
+    var buf: *u8 = { *hdls_slot };
+    if tail == cap {
+        if head > (0 as usize) {
+            let live: usize = tail -% head;
+            { memmove(buf, buf + (head *% (8 as usize)), live *% (8 as usize)); }
+            head = 0 as usize;
+            tail = live;
+            { *head_slot = head; }
+            { *tail_slot = tail; }
+        }
+        if tail == cap {
+            let new_cap: usize = cap *% (2 as usize);
+            let new_buf: *u8 = { realloc(buf, new_cap *% (8 as usize)) };
+            buf = new_buf;
+            { *hdls_slot = buf; }
+            cap = new_cap;
+            { *cap_slot = cap; }
+        }
+    }
+    let arr: **u8 = { buf as **u8 };
+    { *(arr + tail) = hdl; }
+    { *tail_slot = tail +% (1 as usize); }
+}
+
+fn _ts_on_complete(awaitee: *u8, ctx: *u8) {
+    _ts_push_ready(ctx, awaitee);
+    let waiter_slot: **u8 = { (ctx + _ts_off_waiter()) as **u8 };
+    let waiter: *u8 = { *waiter_slot };
+    if waiter.is_not_null() {
+        { *waiter_slot = 0 as *u8; }
+        reactor::enqueue_pending(waiter);
+    }
+}
+
+// RAII guard clearing `ctrl.waiter_hdl` on both normal resume AND coroutine
+// cancellation (codegen's `emit_coro_cancel_drops` runs struct `drop`s).
+struct _TaskSetWaiterGuard {
+    opaque _ctrl: *u8,
+}
+
+impl _TaskSetWaiterGuard {
+    fn drop(ref this) {
+        if this._ctrl.is_not_null() {
+            let waiter_slot: **u8 = { (this._ctrl + _ts_off_waiter()) as **u8 };
+            { *waiter_slot = 0 as *u8; }
+            this._ctrl = 0 as *u8;
+        }
+    }
+}
+
+struct TaskSet[T] {
+    opaque _ctrl: *u8,
+}
+
+fn _ts_alloc_ctrl() -> *u8 {
+    let ctrl: *u8 = { malloc(_ts_ctrl_bytes()) };
+    if ctrl.is_null() { return ctrl; }
+    let init_cap: usize = 8 as usize;
+    let rbuf: *u8 = { malloc(init_cap *% (8 as usize)) };
+    let lbuf: *u8 = { malloc(init_cap *% (8 as usize)) };
+    if rbuf.is_null() || lbuf.is_null() {
+        if rbuf.is_not_null() { { free(rbuf); } }
+        if lbuf.is_not_null() { { free(lbuf); } }
+        { free(ctrl); }
+        return { 0 as *u8 };
+    }
+    { *((ctrl + _ts_off_waiter()) as **u8) = 0 as *u8; }
+    { *((ctrl + _ts_off_ready_hdls()) as **u8) = rbuf; }
+    { *((ctrl + _ts_off_ready_head()) as *usize) = 0 as usize; }
+    { *((ctrl + _ts_off_ready_tail()) as *usize) = 0 as usize; }
+    { *((ctrl + _ts_off_cap_ready()) as *usize) = init_cap; }
+    { *((ctrl + _ts_off_live_hdls()) as **u8) = lbuf; }
+    { *((ctrl + _ts_off_n_live()) as *usize) = 0 as usize; }
+    { *((ctrl + _ts_off_cap_live()) as *usize) = init_cap; }
+    return ctrl;
+}
+
+impl TaskSet[T] {
+    fn new() -> TaskSet[T] {
+        return TaskSet[T] { _ctrl: _ts_alloc_ctrl() };
+    }
+
+    fn count(this) -> usize {
+        if this._ctrl.is_null() { return 0 as usize; }
+        return { *((this._ctrl + _ts_off_n_live()) as *usize) };
+    }
+
+    fn is_empty(this) -> bool {
+        return this.count() == (0 as usize);
+    }
+
+    // Add a task to the set. The task begins running immediately (async fns
+    // run eagerly to their first suspend point); if it has already completed,
+    // it is queued for immediate delivery on the next `next()` call.
+    fn push(ref this, take task: future::Future[T]) -> status::Status {
+        if this._ctrl.is_null() {
+            this._ctrl = _ts_alloc_ctrl();
+            if this._ctrl.is_null() {
+                return status::Status::OutOfMemory;
+            }
+        }
+        let n_slot: *usize = { (this._ctrl + _ts_off_n_live()) as *usize };
+        let cap_slot: *usize = { (this._ctrl + _ts_off_cap_live()) as *usize };
+        let live_slot: **u8 = { (this._ctrl + _ts_off_live_hdls()) as **u8 };
+        let n: usize = { *n_slot };
+        var cap: usize = { *cap_slot };
+        if n == cap {
+            let new_cap: usize = cap *% (2 as usize);
+            let grown: *u8 = { realloc(*live_slot, new_cap *% (8 as usize)) };
+            if grown.is_null() {
+                return status::Status::OutOfMemory;
+            }
+            { *live_slot = grown; }
+            { *cap_slot = new_cap; }
+        }
+        let hdl: *u8 = task.into_raw();
+        let arr: **u8 = { (*live_slot) as **u8 };
+        { *(arr + n) = hdl; }
+        { *n_slot = n +% (1 as usize); }
+        if { #coro_done(hdl) } != (0 as i32) {
+            _ts_push_ready(this._ctrl, hdl);
+        } else {
+            reactor::register_notifier(hdl, _ts_on_complete, this._ctrl);
+        }
+        return status::Status::Ok;
+    }
+
+    // Wait for and return the next completed task's value in completion order,
+    // or `None` once the set is empty.
+    async fn next(ref this) -> option::Option[T] {
+        if this._ctrl.is_null() {
+            return option::Option[T]::None;
+        }
+        let head_slot: *usize = { (this._ctrl + _ts_off_ready_head()) as *usize };
+        let tail_slot: *usize = { (this._ctrl + _ts_off_ready_tail()) as *usize };
+        let n_slot: *usize = { (this._ctrl + _ts_off_n_live()) as *usize };
+        loop {
+            let head: usize = { *head_slot };
+            let tail: usize = { *tail_slot };
+            if head < tail {
+                let rarr: **u8 = { *((this._ctrl + _ts_off_ready_hdls()) as **u8) as **u8 };
+                let hdl: *u8 = { *(rarr + head) };
+                let next_head: usize = head +% (1 as usize);
+                if next_head == tail {
+                    { *head_slot = 0 as usize; }
+                    { *tail_slot = 0 as usize; }
+                } else {
+                    { *head_slot = next_head; }
+                }
+                // Remove `hdl` from `live_hdls` (swap-remove).
+                let larr: **u8 = { *((this._ctrl + _ts_off_live_hdls()) as **u8) as **u8 };
+                let n: usize = { *n_slot };
+                var i: usize = 0 as usize;
+                while i < n {
+                    if { *(larr + i) } == hdl {
+                        let last_i: usize = n -% (1 as usize);
+                        if i != last_i {
+                            { *(larr + i) = *(larr + last_i); }
+                        }
+                        { *n_slot = last_i; }
+                        break;
+                    }
+                    i = i +% (1 as usize);
+                }
+                let prom: *T = { #coro_promise::[T](hdl) };
+                let v: T = { #take::[T](prom) };
+                let f: future::Future[T] = future::from_raw::[T](hdl);
+                f.cancel();
+                return option::Option[T]::Some(v);
+            }
+            if { *n_slot } == (0 as usize) {
+                return option::Option[T]::None;
+            }
+            let waiter_slot: **u8 = { (this._ctrl + _ts_off_waiter()) as **u8 };
+            { *waiter_slot = #coro_self(); }
+            let _guard: _TaskSetWaiterGuard = _TaskSetWaiterGuard { _ctrl: this._ctrl };
+            { #coro_suspend(); }
+        }
+    }
+
+    // Cancel and drop all remaining tasks in the set.
+    fn cancel_all(ref this) {
+        if this._ctrl.is_null() { return; }
+        let n_slot: *usize = { (this._ctrl + _ts_off_n_live()) as *usize };
+        let larr: **u8 = { *((this._ctrl + _ts_off_live_hdls()) as **u8) as **u8 };
+        let n: usize = { *n_slot };
+        { *n_slot = 0 as usize; }
+        { *((this._ctrl + _ts_off_ready_head()) as *usize) = 0 as usize; }
+        { *((this._ctrl + _ts_off_ready_tail()) as *usize) = 0 as usize; }
+        var i: usize = 0 as usize;
+        while i < n {
+            let hdl: *u8 = { *(larr + i) };
+            if hdl.is_not_null() {
+                reactor::unregister_notifier(hdl);
+                let f: future::Future[T] = future::from_raw::[T](hdl);
+                f.cancel();
+            }
+            i = i +% (1 as usize);
+        }
+    }
+
+    fn drop(ref this) {
+        if this._ctrl.is_not_null() {
+            this.cancel_all();
+            let rbuf: *u8 = { *((this._ctrl + _ts_off_ready_hdls()) as **u8) };
+            let lbuf: *u8 = { *((this._ctrl + _ts_off_live_hdls()) as **u8) };
+            { free(rbuf); }
+            { free(lbuf); }
+            { free(this._ctrl); }
+            this._ctrl = 0 as *u8;
+        }
     }
 }
 
@@ -702,4 +1050,81 @@ fn the_awaiter_table_is_left_empty_by_a_completed_wait() {
     // use-after-free — if round one leaks, round two is where it bites.
     assert _await_five_ticks().wait() == 5;
     assert reactor::awaiter_count() == before;
+}
+
+// ───────────────────── TaskSet[T] tests ─────────────────────
+
+async fn _delayed_id(delay_ms: u64, id: i32) -> i32 {
+    if delay_ms > (0 as u64) {
+        await time::sleep(delay_ms);
+    }
+    return id;
+}
+
+async fn _run_taskset_completion_order() -> vec::Vec[i32] {
+    var set: TaskSet[i32] = TaskSet[i32]::new();
+    let _s1: status::Status = set.push(_delayed_id(150 as u64, 1));
+    let _s2: status::Status = set.push(_delayed_id(10 as u64, 2));
+    let _s3: status::Status = set.push(_delayed_id(70 as u64, 3));
+    let _s4: status::Status = set.push(_delayed_id(0 as u64, 4)); // already ready!
+    var out: vec::Vec[i32] = vec::new::[i32]();
+    while let option::Option::Some(v) = await set.next() {
+        let _p: status::Status = out.append(v);
+        if v == 2 {
+            // Push a new task mid-flight while draining!
+            let _s5: status::Status = set.push(_delayed_id(10 as u64, 5));
+        }
+    }
+    return out;
+}
+
+#[test]
+fn taskset_yields_in_completion_order_and_accepts_midflight_push() {
+    reactor::teardown();
+    let out: vec::Vec[i32] = _run_taskset_completion_order().wait();
+    assert out.count() == (5 as usize);
+    // 4 was already ready; 2 finishes at ~10ms; 5 finishes ~20ms; 3 at ~70ms; 1 at ~150ms.
+    match out.at(0 as usize) { option::Option::Some(v) => { assert v == 4; } option::Option::None => { assert false; } }
+    match out.at(1 as usize) { option::Option::Some(v) => { assert v == 2; } option::Option::None => { assert false; } }
+    match out.at(2 as usize) { option::Option::Some(v) => { assert v == 5; } option::Option::None => { assert false; } }
+    match out.at(3 as usize) { option::Option::Some(v) => { assert v == 3; } option::Option::None => { assert false; } }
+    match out.at(4 as usize) { option::Option::Some(v) => { assert v == 1; } option::Option::None => { assert false; } }
+    assert reactor::waiter_count() == (0 as i32);
+    assert reactor::awaiter_count() == (0 as i32);
+}
+
+struct _TsDropTrack {
+    opaque _slot: *i32,
+}
+
+impl _TsDropTrack {
+    fn drop(ref this) {
+        if this._slot.is_not_null() {
+            let cur: i32 = { *this._slot };
+            { *this._slot = cur +% (1 as i32); }
+            this._slot = 0 as *u8 as *i32;
+        }
+    }
+}
+
+async fn _parked_ts_task(counter: *i32) -> i32 {
+    let _g: _TsDropTrack = _TsDropTrack { _slot: counter };
+    await time::sleep(5000 as u64);
+    return 1;
+}
+
+#[test]
+fn dropping_taskset_cancels_all_remaining_tasks_and_runs_drops() {
+    reactor::teardown();
+    var drops: i32 = 0;
+    {
+        var set: TaskSet[i32] = TaskSet[i32]::new();
+        let _a: status::Status = set.push(_parked_ts_task(#addr_of(drops)));
+        let _b: status::Status = set.push(_parked_ts_task(#addr_of(drops)));
+        let _c: status::Status = set.push(_parked_ts_task(#addr_of(drops)));
+        assert set.count() == (3 as usize);
+    }
+    assert drops == 3;
+    assert reactor::waiter_count() == (0 as i32);
+    assert reactor::awaiter_count() == (0 as i32);
 }

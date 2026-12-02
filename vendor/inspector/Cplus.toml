@@ -2,6 +2,7 @@
 name    = "inspector"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # inspector — a developer-only live inspector for a mounted facet tree.
 #

@@ -4110,6 +4110,7 @@ impl Lower {
 
     fn expand_derives(&mut self, prog: &mut Program) {
         // Pass 1 (read-only): the type tables generation consults.
+        let codec_env = crate::codec_derive::CodecEnv::collect(prog);
         let mut struct_fields: std::collections::HashMap<String, Vec<(String, Type)>> =
             std::collections::HashMap::new();
         let mut enums_payload_free: std::collections::HashMap<String, bool> =
@@ -4154,6 +4155,20 @@ impl Lower {
             let Some(iface) = b.interface_name.clone() else {
                 continue;
             };
+            if let Some(ckind) = codec_env.is_codec_iface(&iface.name) {
+                self.set_current_file(origin.as_deref());
+                match crate::codec_derive::try_expand_codec_derive(&codec_env, ckind, b, iface.span)
+                {
+                    Ok(Some(method)) => b.methods.push(method),
+                    Ok(None) => {}
+                    Err(errs) => {
+                        for (msg, sp) in errs {
+                            self.err("E0920", msg, sp);
+                        }
+                    }
+                }
+                continue;
+            }
             if !DERIVABLE.contains(&iface.name.as_str()) {
                 continue;
             }

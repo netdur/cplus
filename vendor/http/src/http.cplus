@@ -83,6 +83,13 @@ import "stdlib/vec" as vec;
 import "stdlib/option" as option;
 import "stdlib/result" as result;
 import "stdlib/status" as status;
+import "stdlib/codec" as codec;
+import "stdlib/thread" as thread;
+import "stdlib/executor" as executor;
+import "stdlib/net" as net;
+import "stdlib/url" as url;
+import "stdlib/str" as strx;
+import "json/json" as json;
 
 // NO PLATFORM IMPORT HERE, and that is the property this module is for. It
 // used to name `objc/runtime` and `objc/bridge`; the transport does now, and a
@@ -119,19 +126,32 @@ enum Method {
     Put,
     Patch,
     Delete,
+    Options,
 }
 
 // The wire spelling of a method — what goes on the request line, uppercase as
 // RFC 9110 requires (method names are case-SENSITIVE, unlike header names).
 fn method_name(m: Method) -> str {
     return match m {
-        Method::Get    => "GET",
-        Method::Head   => "HEAD",
-        Method::Post   => "POST",
-        Method::Put    => "PUT",
-        Method::Patch  => "PATCH",
-        Method::Delete => "DELETE",
+        Method::Get     => "GET",
+        Method::Head    => "HEAD",
+        Method::Post    => "POST",
+        Method::Put     => "PUT",
+        Method::Patch   => "PATCH",
+        Method::Delete  => "DELETE",
+        Method::Options => "OPTIONS",
     };
+}
+
+fn method_from_str(s: str) -> option::Option[Method] {
+    if s == "GET" { return option::Option[Method]::Some(Method::Get); }
+    if s == "HEAD" { return option::Option[Method]::Some(Method::Head); }
+    if s == "POST" { return option::Option[Method]::Some(Method::Post); }
+    if s == "PUT" { return option::Option[Method]::Some(Method::Put); }
+    if s == "PATCH" { return option::Option[Method]::Some(Method::Patch); }
+    if s == "DELETE" { return option::Option[Method]::Some(Method::Delete); }
+    if s == "OPTIONS" { return option::Option[Method]::Some(Method::Options); }
+    return option::Option[Method]::None;
 }
 
 // One header field. Names are case-INsensitive on the wire (RFC 9110 §5.1),
@@ -216,6 +236,44 @@ impl Request {
     fn set_timeout(ref this, seconds: f64) {
         this.timeout_seconds = seconds;
     }
+
+    // Append a header without replacing existing values of the same name.
+    fn append_header(ref this, name: str, value: str) -> status::Status {
+        return this.headers.append(Header { name: text::from_str(name), value: text::from_str(value) });
+    }
+
+    // Encode `value` via `stdlib/codec` into JSON, set `Content-Type: application/json`,
+    // and attach it as the request body.
+    fn set_json[T: codec::Encode](ref this, value: T) -> status::Status {
+        let ct: status::Status = this.set_header("Content-Type", to: "application/json");
+        if ct != status::Status::Ok { return ct; }
+        let encoded: text::Text = json::encode_to_text::[T](value);
+        return this.set_body_text(encoded.view());
+    }
+}
+
+// Response status + headers available before the streaming body finishes.
+struct ResponseHead {
+    status: i32,
+    _headers: vec::Vec[Header],
+}
+
+impl ResponseHead {
+    fn from_parts(status: i32, take headers: vec::Vec[Header]) -> ResponseHead {
+        return ResponseHead { status: status, _headers: headers };
+    }
+
+    fn is_success(this) -> bool {
+        return this.status >= 200 && this.status <= 299;
+    }
+
+    fn header(this, name: str) -> option::Option[text::Text] {
+        return _find_header(this._headers, name);
+    }
+
+    fn header_count(this) -> usize {
+        return this._headers.count();
+    }
 }
 
 // What came back. A NON-2xx status is DATA, not an error: the server answered,
@@ -267,6 +325,26 @@ impl Response {
     // read `body` directly when it is not.
     fn body_text(this) -> text::Text {
         return text::from_str(this.body.as_byte_view());
+    }
+
+    // Decode the JSON response body directly into any `T: codec::Decode`.
+    fn decode_json[T: codec::Decode](this) -> result::Result[T, codec::DecodeError] {
+        return json::decode_from_str::[T](this.body.as_byte_view());
+    }
+
+    // Read header name/value at index `at`.
+    fn header_name_at(this, at: usize) -> option::Option[text::Text] {
+        guard let option::Option[*Header]::Some(h) = this._headers.at_ptr(at) else {
+            return option::Option[text::Text]::None;
+        };
+        return option::Option[text::Text]::Some({ (*h).name.clone() });
+    }
+
+    fn header_value_at(this, at: usize) -> option::Option[text::Text] {
+        guard let option::Option[*Header]::Some(h) = this._headers.at_ptr(at) else {
+            return option::Option[text::Text]::None;
+        };
+        return option::Option[text::Text]::Some({ (*h).value.clone() });
     }
 }
 
@@ -333,6 +411,639 @@ fn send(req: Request) -> result::Result[Response, Error] {
     { http_transport_perform_v1(#addr_of(req), #addr_of(ok), #addr_of(resp), #addr_of(err)) };
     if ok { return result::Result[Response, Error]::Ok(resp); }
     return result::Result[Response, Error]::Err(err);
+}
+
+// ==========================================================================
+// Async & Streaming HTTP Client (Track 3.2)
+// ==========================================================================
+
+fn _send_worker(take req: Request) -> result::Result[Response, Error] {
+    return send(req);
+}
+
+// Asynchronous non-blocking HTTP(S) request over the platform's native TLS stack.
+// Offloads the blocking OS client to a worker thread and wakes the reactor via
+// `executor::join_worker` (zero polling).
+async fn send_async(take req: Request) -> result::Result[Response, Error] {
+    let h: thread::JoinHandle[result::Result[Response, Error]] =
+        thread::spawn_with::[Request, result::Result[Response, Error]](req, _send_worker);
+    return await executor::join_worker::[result::Result[Response, Error]](h);
+}
+
+async fn get_async(take url_text: text::Text) -> result::Result[Response, Error] {
+    let req: Request = Request::new(url_text.view());
+    return await send_async(req);
+}
+
+// ---- Incremental HTTP/1.1 async stream (http://) + OS-TLS fallback (https://) ----
+
+fn _clone_headers(src: vec::Vec[Header]) -> vec::Vec[Header] {
+    var out: vec::Vec[Header] = vec::new::[Header]();
+    var i: usize = 0 as usize;
+    let n: usize = src.count();
+    while i < n {
+        match src.at_ptr(i) {
+            option::Option::Some(h) => {
+                let _a: status::Status = out.append(Header {
+                    name: { (*h).name.clone() },
+                    value: { (*h).value.clone() },
+                });
+            }
+            option::Option::None => {}
+        }
+        i = i +% (1 as usize);
+    }
+    return out;
+}
+
+fn _find_crlf(buf: vec::Vec[u8], start: usize) -> option::Option[usize] {
+    let n: usize = buf.count();
+    if n < (2 as usize) || start >= n { return option::Option[usize]::None; }
+    let s: u8[] = buf.as_slice();
+    let p: *u8 = { #slice_ptr(s) };
+    var i: usize = start;
+    while i +% (1 as usize) < n {
+        if { *(p + i) } == 13u8 && { *(p + (i +% (1 as usize))) } == 10u8 {
+            return option::Option[usize]::Some(i);
+        }
+        i = i +% (1 as usize);
+    }
+    return option::Option[usize]::None;
+}
+
+fn _find_header_end(buf: vec::Vec[u8]) -> option::Option[usize] {
+    let n: usize = buf.count();
+    if n < (4 as usize) { return option::Option[usize]::None; }
+    let s: u8[] = buf.as_slice();
+    let p: *u8 = { #slice_ptr(s) };
+    var i: usize = 0 as usize;
+    while i +% (3 as usize) < n {
+        if { *(p + i) } == 13u8 && { *(p + (i +% (1 as usize))) } == 10u8
+            && { *(p + (i +% (2 as usize))) } == 13u8 && { *(p + (i +% (3 as usize))) } == 10u8 {
+            return option::Option[usize]::Some(i);
+        }
+        i = i +% (1 as usize);
+    }
+    return option::Option[usize]::None;
+}
+
+fn _consume_prefix(ref buf: vec::Vec[u8], count: usize) -> vec::Vec[u8] {
+    let n: usize = buf.count();
+    var taken: vec::Vec[u8] = vec::new::[u8]();
+    var take_n: usize = count;
+    if take_n > n { take_n = n; }
+    let s: u8[] = buf.as_slice();
+    let p: *u8 = { #slice_ptr(s) };
+    var i: usize = 0 as usize;
+    while i < take_n {
+        let _a: status::Status = taken.append({ *(p + i) });
+        i = i +% (1 as usize);
+    }
+    var rest: vec::Vec[u8] = vec::new::[u8]();
+    var j: usize = take_n;
+    while j < n {
+        let _b: status::Status = rest.append({ *(p + j) });
+        j = j +% (1 as usize);
+    }
+    buf = rest;
+    return taken;
+}
+
+fn _drop_prefix(ref buf: vec::Vec[u8], count: usize) {
+    let _discard: vec::Vec[u8] = _consume_prefix(buf, count);
+}
+
+fn _parse_hex_usize(s: str) -> option::Option[usize] {
+    let n: usize = #str_len(s);
+    if n == (0 as usize) { return option::Option[usize]::None; }
+    let p: *u8 = #str_ptr(s);
+    var acc: usize = 0 as usize;
+    var digits: usize = 0 as usize;
+    var i: usize = 0 as usize;
+    while i < n {
+        let b: u8 = { *(p + i) };
+        if b == 59u8 || b == 32u8 || b == 9u8 { break; } // ';' extension or whitespace
+        var d: usize = 0 as usize;
+        if b >= 48u8 && b <= 57u8 { d = (b -% 48u8) as usize; }
+        else if b >= 97u8 && b <= 102u8 { d = ((b -% 97u8) +% 10u8) as usize; }
+        else if b >= 65u8 && b <= 70u8 { d = ((b -% 65u8) +% 10u8) as usize; }
+        else { return option::Option[usize]::None; }
+        acc = (acc *% (16 as usize)) +% d;
+        digits = digits +% (1 as usize);
+        i = i +% (1 as usize);
+    }
+    if digits == (0 as usize) { return option::Option[usize]::None; }
+    return option::Option[usize]::Some(acc);
+}
+
+fn _parse_dec_i64(s: str) -> option::Option[i64] {
+    let trimmed: str = s.trim();
+    let n: usize = #str_len(trimmed);
+    if n == (0 as usize) { return option::Option[i64]::None; }
+    let p: *u8 = #str_ptr(trimmed);
+    var acc: i64 = 0 as i64;
+    var i: usize = 0 as usize;
+    while i < n {
+        let b: u8 = { *(p + i) };
+        if b < 48u8 || b > 57u8 { return option::Option[i64]::None; }
+        acc = (acc *% (10 as i64)) +% ((b -% 48u8) as i64);
+        i = i +% (1 as usize);
+    }
+    return option::Option[i64]::Some(acc);
+}
+
+fn _append_u64_dec(ref out: text::Text, val: usize) {
+    var v: usize = val;
+    var tmp: [u8; 24] = [0u8; 24];
+    var len: usize = 0 as usize;
+    if v == (0 as usize) {
+        let _z: status::Status = out.append("0");
+        return;
+    }
+    while v > (0 as usize) {
+        tmp[len] = (48u8 +% ((v % (10 as usize)) as u8));
+        v = v / (10 as usize);
+        len = len +% (1 as usize);
+    }
+    var rev: [u8; 24] = [0u8; 24];
+    var i: usize = 0 as usize;
+    while i < len {
+        rev[i] = tmp[len -% (1 as usize) -% i];
+        i = i +% (1 as usize);
+    }
+    let s: str = { #str_from_raw_parts(#addr_of(rev[0]), len) };
+    let _a: status::Status = out.append(s);
+}
+
+// Framing mode for `ResponseStream`:
+//   0 = buffered single-shot (HTTPS / OS transport)
+//   1 = raw TCP EOF-delimited (e.g. SSE / HTTP/1.0 / Connection: close)
+//   2 = raw TCP fixed Content-Length
+//   3 = raw TCP Transfer-Encoding: chunked
+struct ResponseStream {
+    _status: i32,
+    _headers: vec::Vec[Header],
+    _mode: u8,
+    _tcp: net::TcpStream,
+    _buf: vec::Vec[u8],
+    _remaining: usize,
+    _chunk_rem: usize,
+    _done: bool,
+}
+
+impl ResponseStream {
+    fn head(this) -> ResponseHead {
+        return ResponseHead::from_parts(this._status, _clone_headers(this._headers));
+    }
+
+    fn status(this) -> i32 {
+        return this._status;
+    }
+
+    fn header(this, name: str) -> option::Option[text::Text] {
+        return _find_header(this._headers, name);
+    }
+
+    // Read the next body chunk asynchronously. Returns `Ok(None)` at clean EOF.
+    // Dropping `ResponseStream` early closes the underlying TCP socket immediately.
+    async fn next_chunk(ref this) -> result::Result[option::Option[vec::Vec[u8]], Error] {
+        if this._done {
+            return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                option::Option[vec::Vec[u8]]::None
+            );
+        }
+        // Mode 0: buffered body from OS transport.
+        if this._mode == 0u8 {
+            this._done = true;
+            if this._buf.is_empty() {
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+            let n_all: usize = this._buf.count();
+            let out: vec::Vec[u8] = _consume_prefix(this._buf, n_all);
+            return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                option::Option[vec::Vec[u8]]::Some(out)
+            );
+        }
+
+        // Mode 1: EOF-delimited stream (delivers every arriving read immediately — ideal for SSE).
+        if this._mode == 1u8 {
+            if !this._buf.is_empty() {
+                let n_buf: usize = this._buf.count();
+                let out: vec::Vec[u8] = _consume_prefix(this._buf, n_buf);
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::Some(out)
+                );
+            }
+            if this._tcp.raw_fd() < (0 as i32) {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+            var chunk: vec::Vec[u8] = vec::new::[u8]();
+            guard let result::Result::Ok(n) = await this._tcp.read_into_async(chunk, 8192 as usize) else {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Err(
+                    Error { code: (0 - 1005) as i64, message: text::from_str("socket read failed") }
+                );
+            };
+            if n == (0 as usize) {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+            return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                option::Option[vec::Vec[u8]]::Some(chunk)
+            );
+        }
+
+        // Mode 2: Content-Length bounded stream.
+        if this._mode == 2u8 {
+            if this._remaining == (0 as usize) {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+            if !this._buf.is_empty() {
+                var take_n: usize = this._buf.count();
+                if take_n > this._remaining { take_n = this._remaining; }
+                let out: vec::Vec[u8] = _consume_prefix(this._buf, take_n);
+                this._remaining = this._remaining -% take_n;
+                if this._remaining == (0 as usize) { this._done = true; }
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::Some(out)
+                );
+            }
+            if this._tcp.raw_fd() < (0 as i32) {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+            var want: usize = 8192 as usize;
+            if want > this._remaining { want = this._remaining; }
+            var chunk: vec::Vec[u8] = vec::new::[u8]();
+            guard let result::Result::Ok(n) = await this._tcp.read_into_async(chunk, want) else {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Err(
+                    Error { code: (0 - 1005) as i64, message: text::from_str("socket read failed") }
+                );
+            };
+            if n == (0 as usize) {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+            if n <= this._remaining {
+                this._remaining = this._remaining -% n;
+            } else {
+                this._remaining = 0 as usize;
+            }
+            if this._remaining == (0 as usize) { this._done = true; }
+            return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                option::Option[vec::Vec[u8]]::Some(chunk)
+            );
+        }
+
+        // Mode 3: Transfer-Encoding: chunked (incremental).
+        loop {
+            if this._chunk_rem > (0 as usize) {
+                if !this._buf.is_empty() {
+                    var take_n: usize = this._buf.count();
+                    if take_n > this._chunk_rem { take_n = this._chunk_rem; }
+                    let out: vec::Vec[u8] = _consume_prefix(this._buf, take_n);
+                    this._chunk_rem = this._chunk_rem -% take_n;
+                    return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                        option::Option[vec::Vec[u8]]::Some(out)
+                    );
+                }
+            } else {
+                // Consume optional leading CRLF left over after previous chunk body.
+                if this._buf.count() >= (2 as usize) {
+                    let s0: u8[] = this._buf.as_slice();
+                    let p0: *u8 = { #slice_ptr(s0) };
+                    if { *p0 } == 13u8 && { *(p0 + (1 as usize)) } == 10u8 {
+                        _drop_prefix(this._buf, 2 as usize);
+                    }
+                }
+                match _find_crlf(this._buf, 0 as usize) {
+                    option::Option::Some(eol) => {
+                        let line_bytes: vec::Vec[u8] = _consume_prefix(this._buf, eol);
+                        _drop_prefix(this._buf, 2 as usize); // CRLF
+                        let line_view: str = line_bytes.as_byte_view();
+                        guard let option::Option::Some(sz) = _parse_hex_usize(line_view) else {
+                            this._done = true;
+                            return result::Result[option::Option[vec::Vec[u8]], Error]::Err(
+                                Error { code: (0 - 1017) as i64, message: text::from_str("malformed chunk size") }
+                            );
+                        };
+                        if sz == (0 as usize) {
+                            this._done = true;
+                            return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                                option::Option[vec::Vec[u8]]::None
+                            );
+                        }
+                        this._chunk_rem = sz;
+                        continue;
+                    }
+                    option::Option::None => {}
+                }
+            }
+            if this._tcp.raw_fd() < (0 as i32) {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+            guard let result::Result::Ok(n) = await this._tcp.read_into_async(this._buf, 4096 as usize) else {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Err(
+                    Error { code: (0 - 1005) as i64, message: text::from_str("chunked read failed") }
+                );
+            };
+            if n == (0 as usize) {
+                this._done = true;
+                return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+                    option::Option[vec::Vec[u8]]::None
+                );
+            }
+        }
+        return result::Result[option::Option[vec::Vec[u8]], Error]::Ok(
+            option::Option[vec::Vec[u8]]::None
+        );
+    }
+
+    // Collect the entire remaining stream into a `Response`.
+    async fn collect(take this) -> result::Result[Response, Error] {
+        var s: ResponseStream = this;
+        var body: vec::Vec[u8] = vec::new::[u8]();
+        loop {
+            guard let result::Result::Ok(opt) = await s.next_chunk()
+                else result::Result::Err(e) {
+                return result::Result[Response, Error]::Err(e);
+            };
+            match opt {
+                option::Option::Some(chunk) => {
+                    let _a: status::Status = body.append_slice(chunk.as_slice());
+                }
+                option::Option::None => { break; }
+            }
+        }
+        return result::Result[Response, Error]::Ok(
+            Response::from_parts(s._status, _clone_headers(s._headers), body)
+        );
+    }
+}
+
+fn _parse_http_head(
+    head_bytes: str,
+    ref out_status: i32,
+    ref out_headers: vec::Vec[Header],
+) -> bool {
+    let n: usize = #str_len(head_bytes);
+    let p: *u8 = #str_ptr(head_bytes);
+    // Find first line (status line: `HTTP/1.1 200 OK`).
+    var pos: usize = 0 as usize;
+    var eol: usize = 0 as usize;
+    while eol < n && { *(p + eol) } != 13u8 && { *(p + eol) } != 10u8 {
+        eol = eol +% (1 as usize);
+    }
+    let status_line: str = { #str_from_raw_parts(p, eol) };
+    // Find first space after HTTP/1.x.
+    var sp1: usize = 0 as usize;
+    while sp1 < eol && { *(p + sp1) } != 32u8 { sp1 = sp1 +% (1 as usize); }
+    if sp1 +% (4 as usize) > eol { return false; }
+    let code_str: str = { #str_from_raw_parts(p + (sp1 +% (1 as usize)), 3 as usize) };
+    guard let option::Option::Some(code_i64) = _parse_dec_i64(code_str) else { return false; };
+    out_status = code_i64 as i32;
+    let _sl: str = status_line;
+
+    pos = eol;
+    while pos < n {
+        if { *(p + pos) } == 13u8 || { *(p + pos) } == 10u8 {
+            pos = pos +% (1 as usize);
+            continue;
+        }
+        var line_end: usize = pos;
+        while line_end < n && { *(p + line_end) } != 13u8 && { *(p + line_end) } != 10u8 {
+            line_end = line_end +% (1 as usize);
+        }
+        // Split on first ':'
+        var colon: usize = pos;
+        while colon < line_end && { *(p + colon) } != 58u8 {
+            colon = colon +% (1 as usize);
+        }
+        if colon > pos && colon < line_end {
+            let hname: str = { #str_from_raw_parts(p + pos, colon -% pos) };
+            let hval_raw: str = { #str_from_raw_parts(p + (colon +% (1 as usize)), line_end -% colon -% (1 as usize)) };
+            let hval: str = hval_raw.trim();
+            let _a: status::Status = out_headers.append(Header {
+                name: text::from_str(hname),
+                value: text::from_str(hval),
+            });
+        }
+        pos = line_end;
+    }
+    return true;
+}
+
+// Open a streaming HTTP(S) response.
+// - `http://` streams incrementally over async `stdlib/net::TcpStream` (true chunked & SSE streaming).
+// - `https://` rides on the platform's native TLS stack (`send_async`).
+async fn open_stream(take req: Request) -> result::Result[ResponseStream, Error] {
+    let url_copy: text::Text = req.url.clone();
+    let url_view: str = url_copy.view();
+    let is_plain_http: bool = match url::parse(url_view) {
+        option::Option::Some(u) => u.scheme.equals_ignoring_case("http") && #str_len(u.host) > (0 as usize),
+        option::Option::None => false,
+    };
+
+    if !is_plain_http {
+        guard let result::Result::Ok(resp) = await send_async(req)
+            else result::Result::Err(e) {
+            return result::Result[ResponseStream, Error]::Err(e);
+        };
+        let Response { status, body, _headers } = resp;
+        return result::Result[ResponseStream, Error]::Ok(ResponseStream {
+            _status: status,
+            _headers: _headers,
+            _mode: 0u8,
+            _tcp: net::TcpStream::from_raw_fd((0 - 1) as i32),
+            _buf: body,
+            _remaining: 0 as usize,
+            _chunk_rem: 0 as usize,
+            _done: false,
+        });
+    }
+
+    guard let option::Option::Some(u) = url::parse(url_view) else {
+        return result::Result[ResponseStream, Error]::Err(
+            Error { code: ERROR_INVALID_URL, message: text::from_str("invalid URL") }
+        );
+    };
+    let host_owned: text::Text = text::from_str(u.host);
+    var port: u16 = u.port;
+    if port == (0 as u16) { port = 80 as u16; }
+
+    var wire_req: text::Text = text::new();
+    let _m1: status::Status = wire_req.append(method_name(req.method));
+    let _m2: status::Status = wire_req.append(" ");
+    if #str_len(u.path) == (0 as usize) {
+        let _p0: status::Status = wire_req.append("/");
+    } else {
+        let _p1: status::Status = wire_req.append(u.path);
+    }
+    if #str_len(u.query) > (0 as usize) {
+        let _q0: status::Status = wire_req.append("?");
+        let _q1: status::Status = wire_req.append(u.query);
+    }
+    let _v0: status::Status = wire_req.append(" HTTP/1.1\r\n");
+
+    // Host header (unless explicitly provided).
+    match req.header("Host") {
+        option::Option::Some(_) => {}
+        option::Option::None => {
+            let _h0: status::Status = wire_req.append("Host: ");
+            let _h1: status::Status = wire_req.append(host_owned.view());
+            if port != (80 as u16) {
+                let _hc: status::Status = wire_req.append(":");
+                _append_u64_dec(wire_req, port as usize);
+            }
+            let _h2: status::Status = wire_req.append("\r\n");
+        }
+    }
+    match req.header("Connection") {
+        option::Option::Some(_) => {}
+        option::Option::None => {
+            let _c0: status::Status = wire_req.append("Connection: close\r\n");
+        }
+    }
+    var hi: usize = 0 as usize;
+    while hi < req.headers.count() {
+        match req.headers.at_ptr(hi) {
+            option::Option::Some(h) => {
+                let _hn: status::Status = wire_req.append({ (*h).name.view() });
+                let _hs: status::Status = wire_req.append(": ");
+                let _hv: status::Status = wire_req.append({ (*h).value.view() });
+                let _he: status::Status = wire_req.append("\r\n");
+            }
+            option::Option::None => {}
+        }
+        hi = hi +% (1 as usize);
+    }
+    if req.body.count() > (0 as usize) {
+        match req.header("Content-Length") {
+            option::Option::Some(_) => {}
+            option::Option::None => {
+                let _cl0: status::Status = wire_req.append("Content-Length: ");
+                _append_u64_dec(wire_req, req.body.count());
+                let _cl1: status::Status = wire_req.append("\r\n");
+            }
+        }
+    }
+    let _hend: status::Status = wire_req.append("\r\n");
+
+    guard let result::Result::Ok(stream0) = await net::TcpStream::connect_async(host_owned, port) else {
+        return result::Result[ResponseStream, Error]::Err(
+            Error { code: (0 - 1004) as i64, message: text::from_str("could not connect to server") }
+        );
+    };
+    var stream: net::TcpStream = stream0;
+    let head_slice: u8[] = { #slice_from_raw_parts(#str_ptr(wire_req.view()), #str_len(wire_req.view())) };
+    guard let result::Result::Ok(_w1) = await stream.write_slice_async(head_slice) else {
+        return result::Result[ResponseStream, Error]::Err(
+            Error { code: (0 - 1005) as i64, message: text::from_str("failed to write request headers") }
+        );
+    };
+    if req.body.count() > (0 as usize) {
+        guard let result::Result::Ok(_w2) = await stream.write_slice_async(req.body.as_slice()) else {
+            return result::Result[ResponseStream, Error]::Err(
+                Error { code: (0 - 1005) as i64, message: text::from_str("failed to write request body") }
+            );
+        };
+    }
+
+    // Read until `\r\n\r\n` (cap headers at 64 KiB).
+    var buf: vec::Vec[u8] = vec::new::[u8]();
+    var head_end: usize = 0 as usize;
+    var found_head: bool = false;
+    while !found_head {
+        match _find_header_end(buf) {
+            option::Option::Some(idx) => {
+                head_end = idx;
+                found_head = true;
+            }
+            option::Option::None => {
+                if buf.count() > (65536 as usize) {
+                    return result::Result[ResponseStream, Error]::Err(
+                        Error { code: (0 - 1017) as i64, message: text::from_str("response headers too large") }
+                    );
+                }
+                guard let result::Result::Ok(n) = await stream.read_into_async(buf, 4096 as usize) else {
+                    return result::Result[ResponseStream, Error]::Err(
+                        Error { code: (0 - 1005) as i64, message: text::from_str("failed reading response headers") }
+                    );
+                };
+                if n == (0 as usize) {
+                    return result::Result[ResponseStream, Error]::Err(
+                        Error { code: ERROR_NO_RESPONSE, message: text::from_str("connection closed before response headers") }
+                    );
+                }
+            }
+        }
+    }
+
+    let raw_head: vec::Vec[u8] = _consume_prefix(buf, head_end);
+    _drop_prefix(buf, 4 as usize); // "\r\n\r\n"
+
+    var status_code: i32 = 0 as i32;
+    var resp_headers: vec::Vec[Header] = vec::new::[Header]();
+    if !_parse_http_head(raw_head.as_byte_view(), status_code, resp_headers) {
+        return result::Result[ResponseStream, Error]::Err(
+            Error { code: (0 - 1017) as i64, message: text::from_str("malformed HTTP response head") }
+        );
+    }
+
+    var mode: u8 = 1u8;
+    var remaining: usize = 0 as usize;
+    match _find_header(resp_headers, "Transfer-Encoding") {
+        option::Option::Some(te) => {
+            if te.contains("chunked") || te.contains("Chunked") {
+                mode = 3u8;
+            }
+        }
+        option::Option::None => {}
+    }
+    if mode == 1u8 {
+        match _find_header(resp_headers, "Content-Length") {
+            option::Option::Some(cl) => {
+                match _parse_dec_i64(cl.view()) {
+                    option::Option::Some(n_i64) => {
+                        mode = 2u8;
+                        remaining = n_i64 as usize;
+                    }
+                    option::Option::None => {}
+                }
+            }
+            option::Option::None => {}
+        }
+    }
+
+    return result::Result[ResponseStream, Error]::Ok(ResponseStream {
+        _status: status_code,
+        _headers: resp_headers,
+        _mode: mode,
+        _tcp: stream,
+        _buf: buf,
+        _remaining: remaining,
+        _chunk_rem: 0 as usize,
+        _done: false,
+    });
 }
 
 // ==========================================================================

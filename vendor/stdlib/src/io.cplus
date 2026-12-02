@@ -1,7 +1,23 @@
-// stdlib/io.cplus — process-level stdin/stdout/stderr I/O.
+// stdlib/io.cplus — process-level stdin/stdout/stderr I/O + shared byte-stream
+// narrow-waist interfaces (`ByteRead`, `ByteWrite`).
 //
 // Built on libc `write` via `extern fn`. Users never see `extern fn` —
 // they just call `print` / `println` / etc.
+
+import "./result" as result;
+import "./vec" as vec;
+
+// ───────────────────── Narrow-Waist Stream Vocabulary ─────────────────────
+
+// Synchronous byte reader (implemented by `TcpStream`, files, memory buffers).
+interface ByteRead {
+    fn read(ref this, ref dst: vec::Vec[u8], limit: usize) -> result::Result[usize, result::IoError];
+}
+
+// Synchronous byte writer (implemented by `TcpStream`, files, memory buffers).
+interface ByteWrite {
+    fn write(ref this, src: u8[]) -> result::Result[usize, result::IoError];
+}
 
 extern fn write(fd: i32, buf: *u8, count: usize) -> isize;
 extern fn printf(fmt: *u8, ...) -> i32;

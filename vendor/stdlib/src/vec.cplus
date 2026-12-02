@@ -27,6 +27,7 @@ extern fn free(p: *u8);
 extern fn memcpy(dest: *u8, src: *u8, n: usize) -> *u8;
 extern fn memmove(dest: *u8, src: *u8, n: usize) -> *u8;
 
+#[lang("vec")]
 struct Vec[T] {
     _ptr: *T,
     _len: usize,
