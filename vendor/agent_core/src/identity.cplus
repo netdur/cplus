@@ -46,6 +46,7 @@ import "stdlib/vec" as vec;
 import "stdlib/option" as option;
 import "stdlib/result" as result;
 import "stdlib/hash_map" as hash_map;
+import "stdlib/string_map" as string_map;
 import "stdlib/text" as text;
 import "./auth" as auth;
 
@@ -399,7 +400,7 @@ struct Registry {
     // 4242" label without naming any of them. The leak is never the field you
     // remembered.
     tiers: vec::Vec[u32],
-    index: hash_map::HashMap[str, usize],
+    index: string_map::StringMap[usize],
     sibling_counts: hash_map::HashMap[usize, usize],
 }
 
@@ -417,7 +418,7 @@ fn new() -> Registry {
         exposed: vec::new::[bool](),
         excluded: vec::new::[bool](),
         tiers: vec::new::[u32](),
-        index: hash_map::new::[str, usize](),
+        index: string_map::new::[usize](),
         sibling_counts: hash_map::new::[usize, usize](),
     };
     // The app root is always exposed: it is the agent-visible tree's root.
@@ -859,7 +860,8 @@ impl Registry {
     // drop (see the ordering rule at the top of this file).
     fn push_node(ref this, take id: text::Text, role: Role, parent: option::Option[usize], exposed: bool) -> usize {
         let node_id: usize = this.ids.count();
-        if this.index.contains_key(id.view()) {
+        var stored_id: text::Text = id;
+        if this.index.contains_key(stored_id.view()) {
             // Repeated component keys in independent windows must never replace
             // the first window's address. Qualify the duplicate by its window.
             var owner = this.root();
@@ -870,12 +872,15 @@ impl Registry {
                 next = this.parent_of(p);
             }
             let prefix: str = this.id_view(owner);
-            let qualified: text::Text = "${prefix}/${id}";
+            let qualified: text::Text = "${prefix}/${stored_id}";
             if this.index.contains_key(qualified.view()) {
-                let _ = this.ids.append("${qualified}#${node_id}");
-            } else { let _ = this.ids.append(text::from_str(qualified.view())); }
-        } else { let _ = this.ids.append(id); }
-        let _ = this.index.insert(this.id_view(node_id), node_id);
+                stored_id = "${qualified}#${node_id}";
+            } else {
+                stored_id = qualified;
+            }
+        }
+        let _ = this.index.insert(stored_id.clone(), node_id);
+        let _ = this.ids.append(stored_id);
         let _ = this.roles.append(role);
         let _ = this.parents.append(parent);
         let _ = this.names.append(text::from_str(""));
