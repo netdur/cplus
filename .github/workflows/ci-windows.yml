@@ -64,9 +64,17 @@ jobs:
           if (-not (Test-Path "$bin\clang.exe")) { throw "clang not found at $bin" }
           Add-Content -Path $env:GITHUB_PATH -Value $bin
           # The `--asan` e2e tests load clang_rt.asan_dynamic-x86_64.dll at run
-          # time; its directory is not on PATH by default.
-          $asan = Get-ChildItem "C:\Program Files\LLVM\lib\clang\*\lib\windows\clang_rt.asan_dynamic-x86_64.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($asan) { Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $asan.FullName) }
+          # time; its directory is not on PATH by default. Ask the active clang
+          # for its own resource dir so an older preinstalled LLVM version (e.g.
+          # clang 20 alongside upgraded clang 23) never shadows the matching DLL.
+          $res = (& "$bin\clang.exe" --print-resource-dir).Trim()
+          $asanDir = Join-Path $res "lib\windows"
+          if (Test-Path (Join-Path $asanDir "clang_rt.asan_dynamic-x86_64.dll")) {
+            Add-Content -Path $env:GITHUB_PATH -Value $asanDir
+          } else {
+            $asan = Get-ChildItem "C:\Program Files\LLVM\lib\clang\*\lib\windows\clang_rt.asan_dynamic-x86_64.dll" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($asan) { Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $asan.FullName) }
+          }
 
       - name: Versions
         run: |

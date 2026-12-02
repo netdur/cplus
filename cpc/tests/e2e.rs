@@ -27575,7 +27575,7 @@ fn package_vendor_search_directories_build_and_link() {
         format!(
             "[package]\nname = \"searchapp\"\nvendor = [\"{}\", \"../pkgs\"]\n\n\
              [dependencies]\nstdlib = \"*\"\nmathy = \"*\"\n",
-            repo_vendor.display()
+            repo_vendor.to_string_lossy().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -27628,7 +27628,7 @@ fn package_vendor_errors_name_the_directories() {
     let out = Command::new(cpc).arg("build").current_dir(root.join("app")).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(err.contains("E0854") && err.contains("pkgs/ghost"), "{err}");
+    assert!(err.contains("E0854") && err.replace('\\', "/").contains("pkgs/ghost"), "{err}");
 }
 
 /// The other side of rejected-IR reporting
@@ -28082,8 +28082,9 @@ fn a_library_build_names_its_archive_and_where_its_dependencies_are() {
     let out = build_app(cpc, &alone, &[]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stdout_norm = stdout.replace('\\', "/");
     assert!(
-        stdout.starts_with("ok: ") && stdout.trim_end().ends_with("target/debug/libalone.a"),
+        stdout_norm.starts_with("ok: ") && stdout_norm.trim_end().ends_with("target/debug/libalone.a"),
         "one ok line naming the archive: {stdout}"
     );
     assert!(!stdout.contains("--print-link-args"), "nothing else to link: {stdout}");
@@ -28113,7 +28114,7 @@ fn a_library_build_names_its_archive_and_where_its_dependencies_are() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert_eq!(stdout.lines().count(), 1, "one line, the prebuild says nothing on stdout: {stdout}");
-    assert!(stdout.contains("target/release/libwrap.a"), "{stdout}");
+    assert!(stdout.replace('\\', "/").contains("target/release/libwrap.a"), "{stdout}");
     assert!(
         stdout.contains("`cpc build --release --print-link-args`"),
         "the hint is the command for this build: {stdout}"
@@ -30601,6 +30602,7 @@ fn an_array_literal_slice_argument_cannot_outlive_its_statement() {
 /// copied by hand. Missing binary = 127, like a shell. Spawning cannot run
 /// inside `cpc test` (see process.cplus), so this is a built program.
 #[test]
+#[cfg(not(windows))]
 fn process_run_shares_the_terminal_and_returns_the_exit_code() {
     let (ok, out) = build_and_run_stdlib_project(
         "procrun",

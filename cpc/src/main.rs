@@ -6655,6 +6655,28 @@ fn run_query(kind: Option<String>, args: Vec<String>, diag_mode: DiagMode) -> Ex
         );
         return ExitCode::FAILURE;
     };
+    if !matches!(
+        kind.as_str(),
+        "def"
+            | "members"
+            | "symbols"
+            | "refs"
+            | "callers"
+            | "callees"
+            | "call-hierarchy"
+            | "context"
+            | "type-at"
+            | "value-refs"
+            | "scope-at"
+            | "complete"
+    ) {
+        eprintln!(
+            "cpc query: unknown query kind `{kind}` (expected: def | members | symbols | \
+             refs | callers | callees | call-hierarchy | context | type-at | value-refs | \
+             scope-at | complete)"
+        );
+        return ExitCode::FAILURE;
+    }
     let loaded = match load_project_for_graph(diag_mode) {
         Ok(l) => l,
         Err(code) => return code,
