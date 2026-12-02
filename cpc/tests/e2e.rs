@@ -24401,7 +24401,7 @@ fn a_range_loop_counts_in_its_bounds_type_and_an_inclusive_range_ends_at_the_max
 
 /// The defined global symbols `nm` reports for an archive or object: the last
 /// token of every line that is neither empty nor a member header.
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 fn defined_globals(nm: &str, path: &Path) -> Vec<String> {
     let out = Command::new(nm)
         .arg("-g")

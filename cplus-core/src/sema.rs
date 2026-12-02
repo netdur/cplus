@@ -695,6 +695,9 @@ pub struct InterfaceDef {
     /// file as either the interface or the implementing type. `None` in
     /// single-file mode.
     pub origin_file: Option<String>,
+    /// True for `#[lang("encode" | "decode" | "schema")]` codec protocol
+    /// interfaces, which are permitted on concrete enums in addition to structs.
+    pub is_codec_lang: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -6296,6 +6299,7 @@ impl SemaCx<'_> {
                 name: "Copy".to_string(),
                 methods: HashMap::new(),
                 origin_file: None,
+                is_codec_lang: false,
             },
         );
         // v0.0.4 Phase 2 Slice 2A: Send and Sync — marker interfaces
@@ -6312,6 +6316,7 @@ impl SemaCx<'_> {
                 name: "Send".to_string(),
                 methods: HashMap::new(),
                 origin_file: None,
+                is_codec_lang: false,
             },
         );
         self.interfaces.insert(
@@ -6320,6 +6325,7 @@ impl SemaCx<'_> {
                 name: "Sync".to_string(),
                 methods: HashMap::new(),
                 origin_file: None,
+                is_codec_lang: false,
             },
         );
         // Single-method interfaces with shared shape.
@@ -6380,6 +6386,7 @@ impl SemaCx<'_> {
                     name: (*name).to_string(),
                     methods,
                     origin_file: None,
+                    is_codec_lang: false,
                 },
             );
         }
@@ -6450,12 +6457,21 @@ impl SemaCx<'_> {
                 );
             }
             self.type_params_stack.pop();
+            let is_codec_lang = idecl.attributes.iter().any(|a| {
+                a.path.name == "lang"
+                    && matches!(
+                        a.args.as_slice(),
+                        [AttrArg::Str(s, _)]
+                            if matches!(s.as_str(), "encode" | "decode" | "schema")
+                    )
+            });
             self.interfaces.insert(
                 idecl.name.name.clone(),
                 InterfaceDef {
                     name: idecl.name.name.clone(),
                     methods,
                     origin_file: item.origin_file.clone(),
+                    is_codec_lang,
                 },
             );
         }
@@ -6593,9 +6609,9 @@ impl SemaCx<'_> {
                 });
                 continue;
             };
-            // Resolve the target type: interface impls work on both structs
-            // and concrete enums (enabling `impl MyEnum: codec::Encode {}`
-            // as well as manual `impl Value: codec::Encode { ... }`).
+            // Resolve the target type: interface impls target concrete structs,
+            // plus concrete enums specifically for blessed codec interfaces
+            // (`#[lang("encode" | "decode" | "schema")]`).
             let (target_ty, target_file, target_methods) =
                 if let Some(&target_id) = self.struct_by_name.get(&b.target.name) {
                     let sdef = &self.structs[target_id.0 as usize];
@@ -6604,18 +6620,31 @@ impl SemaCx<'_> {
                         sdef.origin_file.clone(),
                         &sdef.methods,
                     )
-                } else if let Some(&target_id) = self.enum_by_name.get(&b.target.name) {
-                    let edef = &self.enums[target_id.0 as usize];
-                    (
-                        Ty::Enum(target_id),
-                        edef.origin_file.clone(),
-                        &edef.methods,
-                    )
+                } else if iface.is_codec_lang {
+                    if let Some(&target_id) = self.enum_by_name.get(&b.target.name) {
+                        let edef = &self.enums[target_id.0 as usize];
+                        (
+                            Ty::Enum(target_id),
+                            edef.origin_file.clone(),
+                            &edef.methods,
+                        )
+                    } else {
+                        diags.push(Diag {
+                            code: "E0325",
+                            msg: format!(
+                                "`impl {}: {}` — `{}` is not a known struct or enum",
+                                b.target.name, iface_name.name, b.target.name
+                            ),
+                            span: b.target.span,
+                            origin_file: item.origin_file.clone(),
+                        });
+                        continue;
+                    }
                 } else {
                     diags.push(Diag {
                         code: "E0325",
                         msg: format!(
-                            "`impl {}: {}` — `{}` is not a known struct or enum",
+                            "`impl {}: {}` — `{}` is not a known struct",
                             b.target.name, iface_name.name, b.target.name
                         ),
                         span: b.target.span,
