@@ -5,7 +5,7 @@ name: macOS CI
 # documented at the test step below.
 #
 # cpc emits IR that needs clang/LLVM >= 19 (e.g. the `preserve_nonecc` calling
-# convention + newer struct-ABI IR). The macos-14 runner's *default* Apple clang
+# convention + newer struct-ABI IR). The macos-15 runner's *default* Apple clang
 # is 15, which rejects that IR, so — exactly like Linux (clang-19) and Windows
 # (choco llvm) — we install a recent LLVM via Homebrew and point cpc at it through
 # `$CPC_CLANG`. `SDKROOT` lets the Homebrew clang find the macOS SDK when it links.
@@ -30,7 +30,7 @@ env:
 jobs:
   test:
     name: cargo test --workspace (macOS, Homebrew clang)
-    runs-on: macos-14 # Apple Silicon (arm64)
+    runs-on: macos-15 # Apple Silicon (arm64)
     steps:
       - name: Check out source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
