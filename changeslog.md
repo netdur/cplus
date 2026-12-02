@@ -3,12 +3,19 @@
 User-facing changes per release, newest first. The changelog starts at v0.0.14;
 earlier history lives in each version's archived plan.
 
-## Unreleased
+## v0.1.0 — 2026-12-02
 
-Sealed C-ABI libraries, `for` ranges that count in their bounds' type,
-literal-only expressions that take their position's type, integer `min` /
-`max` / `clamp`, `[package] vendor` search directories, and an internal
-compiler error report for IR that clang rejects.
+The zero-syntax-change modern stack release: a zero-polling coroutine runtime
+with thread-local frame recycling and structured concurrency (`TaskSet`,
+`select2`, `with_timeout`), compiler-synthesized `#[derive(Encode, Decode,
+Schema)]` with Draft 2020-12 JSON Schema validation and `sqlite::decode_row`,
+async DNS/IPv6/HTTP/SSE plus `http_server` (routing, SSE, RFC 6455 WebSocket)
+and `mcp` (Streamable-HTTP/stdio MCP server & client + OpenAI-compatible SSE
+LLM client), `Cplus.lock` integrity verification, policy/license/OSV auditing
+(`cpc pm verify` / `audit`), `cpc init --kind service|mcp`, plus sealed C-ABI
+libraries, `for` ranges that count in their bounds' type, literal-only
+expressions that take their position's type, `[package] vendor` search
+directories, conditional interface impls, and Facet/agent improvements.
 
 ### Upgrade notes
 
@@ -40,6 +47,23 @@ compiler error report for IR that clang rejects.
 
 ### Language and compiler
 
+- **Zero-syntax-change `#[derive(Encode, Decode, Schema)]`.** Structs,
+  payload-free enums, and payload enums (external tagging by default or
+  `#[tag("...")]` internal tagging) synthesize `codec::{Encode, Decode,
+  Schema}` implementations in the compiler with field attributes
+  `#[rename("...")]`, `#[skip]`, `#[default]`, and `#[doc("...")]`, plus
+  `Option[T]`, `Vec[T]`, and `StringMap[T]` support. Unsupported derives report
+  `E0920`.
+- **Conditional interface impls and enum codec impls.** Generic types can
+  conditionally implement interfaces when their type arguments satisfy bounds
+  (used by `Vec[T]: Clone` and `Option[T]: Clone`), and enums may implement
+  `#[lang("encode" | "decode" | "schema")]` codec interfaces while rejecting
+  arbitrary enum interface impls (`E0325`).
+- **Coroutine frame recycling pool and `#coro_self` / `#coro_suspend`.**
+  64-bit targets recycle coroutine frames through a 7-bucket lock-free
+  thread-local size-classed pool (64 B – 4 KiB, bypassed under `--asan` and on
+  32-bit targets). `#coro_self()` and `#coro_suspend()` expose cooperative
+  suspension to the stdlib runtime.
 - **`for` loops.** The counter takes the type of its bounds (above). An
   inclusive range ending at the type's maximum ends: `MAX-1..=MAX` runs
   twice and `0..=255u8` visits every byte value, where the loop used to wrap
@@ -116,6 +140,20 @@ compiler error report for IR that clang rejects.
 
 ### Toolchain and packages
 
+- **Lockfile integrity, policy auditing, and SBOM (`cplus-pm`).**
+  - `Cplus.lock` records canonical SHA-256 package tree digests for pinned
+    dependencies (pure-`*` projects stay lockfile-free). `cpc pm install
+    --locked` refuses drift; `cpc pm verify` checks installed trees offline.
+  - `cpc pm audit` / `cpc pm check-policy` enforces `[policy]` rules in
+    `Cplus.toml` (SPDX `OR`/`AND` license allowlists, missing-license and
+    unpinned-remote gates, D9 conflict elevation, offline OSV advisory DB via
+    `--advisory-db`, and `--format json` NDJSON output).
+  - `cpc pm manifest` emits an enriched JSON SBOM including `[package] license`
+    (MIT added across all vendored packages) and SHA-256 digests.
+- **Service and MCP project templates.** `cpc init --kind service` scaffolds an
+  async HTTP/JSON service using `http_server` + derived codecs; `cpc init
+  --kind mcp` scaffolds a Streamable-HTTP/stdio MCP server using `mcp`.
+- **`cpc query` validates verbs up front** before loading the project graph.
 - **`[library] sealed = true`.** A closed C-ABI product: the archive keeps
   global exactly the package's `export` items. Everything the exports reach,
   the package's name-public functions, the stdlib slice, every dependency
@@ -202,6 +240,40 @@ compiler error report for IR that clang rejects.
 
 ### Standard library
 
+- **Zero-polling async runtime & structured concurrency.**
+  - Monotonic `time::Instant` (`time_sys*.cplus`), `Send + Sync` coalescing
+    `wake::WakeSignal`, zero-polling `Channel`, `JoinHandle`, and
+    `executor::{join_worker, receive_or_cancel}` driven by reactor notifier
+    hooks.
+  - `future::select2`, `future::with_timeout`, and `executor::TaskSet[T]` for
+    structured concurrency with automatic cancellation on drop.
+- **Async networking, DNS, IPv6, and byte-stream interfaces.**
+  - `net::resolve` / `net::resolve_async` (`getaddrinfo`), `IpAddr`,
+    `SocketAddr`, IPv4+IPv6 `TcpListener::bind` / `local_port` /
+    `accept_stream_async`, and `TcpStream::connect` / `connect_async` /
+    `read_some` / `read_into_async` / `write_slice_async`.
+  - `io::ByteRead`, `io::ByteWrite`, `net::AsyncStream`, `line_reader`, and
+    conditional `Clone` on `Vec[T]` / `Option[T]` plus `Vec::replace`.
+- **Format-agnostic codecs, JSON Schema, SQLite, HTTP/SSE, `http_server`, and `mcp`.**
+  - `stdlib/codec` defines concrete `Encoder` / `Decoder` / `SchemaBuilder`
+    vtables and `DecodeError` with nested paths.
+  - `json` adds `encode_to_text`, `encode_to_value`, `decode_from_str`,
+    `decode_from_value`, `schema_of`, and Draft 2020-12 `validate`; `sqlite`
+    adds `decode_row[T: codec::Decode]`.
+  - `http` adds `Method::Options`, `ResponseHead`, `Request::set_json`,
+    `Response::decode_json`, `send_async` / `get_async`, incremental
+    `open_stream` / `ResponseStream`, and WHATWG `sse::SseParser` / `SseStream`.
+  - New `http_server` package: async HTTP/1.1 server with `:id` / `*rest`
+    routing, query parsing, middleware, typed JSON handlers, chunked
+    `SseWriter`, portable SHA-1 RFC 6455 `WebSocket`, and `WakeSignal`
+    graceful shutdown.
+  - New `mcp` package: Streamable-HTTP and stdio `McpServer` / `McpClient` with
+    automatic Draft 2020-12 JSON Schema generation and input validation, plus
+    an OpenAI-compatible SSE `llm` client.
+- **Facet & agent upgrades.** Status items, global hotkeys, floating panel
+  windows, dock badge labels, `CoalescedHop`, `text_metrics`, `row_height_at`,
+  `relist` scroll tracking, `theme::MONOSPACE`, portable `web_driver` hooks,
+  and gated window screenshots (`agent_core` / `agent_*`).
 - **`process::run(argv, cwd:)`** runs a child on this process's stdin,
   stdout and stderr and returns its exit code, so a tool driving `adb` or
   `git` streams their output without a read/write loop:
