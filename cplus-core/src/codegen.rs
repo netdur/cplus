@@ -5467,6 +5467,28 @@ fn coro_end_call_ir() -> String {
     }
 }
 
+/// Emit coroutine frame allocation into `%.coro.mem`. On 64-bit targets this
+/// routes through the thread-local size-classed frame recycling pool; on 32-bit
+/// targets (ESP32, Wasm32) it calls `@malloc(i32 ...)` directly so modules stay
+/// pointer-width clean and avoid 64-bit TLS pool globals.
+fn coro_alloc_ir() -> &'static str {
+    if active_target().pointer_width == 64 {
+        "  %.coro.size = call i64 @llvm.coro.size.i64()\n  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n"
+    } else {
+        "  %.coro.size = call i64 @llvm.coro.size.i64()\n  %.coro.size.sz = trunc i64 %.coro.size to i32\n  %.coro.mem = call ptr @malloc(i32 %.coro.size.sz)\n"
+    }
+}
+
+/// Emit coroutine frame deallocation for `%.coro.mem_free`, pairing with
+/// `coro_alloc_ir`.
+fn coro_free_ir() -> &'static str {
+    if active_target().pointer_width == 64 {
+        "  call void @__cplus_coro_free(ptr %.coro.mem_free)\n"
+    } else {
+        "  call void @free(ptr %.coro.mem_free)\n"
+    }
+}
+
 fn write_preamble(out: &mut String, fn_attrs: &str) {
     let us = usize_llvm_ty();
     out.push_str("; C+ Phase 1 codegen output\n");
@@ -6028,6 +6050,9 @@ fn write_preamble(out: &mut String, fn_attrs: &str) {
     // caches up to 64 frames per power-of-two bucket (64..4096 B) with zero locks,
     // falls back to `free` on cross-thread destruction or oversized frames, and
     // bypasses pooling under ASan so sanitizer UAF checks stay exact.
+    // 64-bit targets only: 32-bit targets (ESP32, Wasm32) reject async coroutines
+    // (E0867) and must not emit 64-bit `malloc(i64)` / `icmp ult i64` into their IR.
+    if active_target().pointer_width == 64 {
     if fn_attrs.contains("sanitize_address") {
         out.push_str(&format!(
             "define {linkage}ptr @__cplus_coro_alloc(i64 %size){fn_attrs} {{\n  \
@@ -6161,6 +6186,7 @@ fn write_preamble(out: &mut String, fn_attrs: &str) {
              ret void\n\
              }}\n"
         ));
+    }
     }
     // Checked-arithmetic intrinsics used in debug mode for signed integers
     // of every supported width. Always declared; LLVM drops unused ones.
@@ -8332,8 +8358,7 @@ fn gen_async_method(
     out.push_str(&format!(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
-    out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
+    out.push_str(coro_alloc_ir());
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(
@@ -8447,9 +8472,7 @@ fn gen_async_method(
     state.body.push_str(
         "  %.coro.mem_free = call ptr @llvm.coro.free(token %.coro.id, ptr %.coro.hdl)\n",
     );
-    state
-        .body
-        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
+    state.body.push_str(coro_free_ir());
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -8594,8 +8617,7 @@ fn gen_gen_method(
     out.push_str(&format!(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
-    out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
+    out.push_str(coro_alloc_ir());
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(Ty::Unit, sigs, types, str_lits, mode, test_mode, md, tramps);
@@ -8685,9 +8707,7 @@ fn gen_gen_method(
     state.body.push_str(
         "  %.coro.mem_free = call ptr @llvm.coro.free(token %.coro.id, ptr %.coro.hdl)\n",
     );
-    state
-        .body
-        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
+    state.body.push_str(coro_free_ir());
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -8810,8 +8830,7 @@ fn gen_gen_function(
     out.push_str(&format!(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
-    out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
+    out.push_str(coro_alloc_ir());
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(Ty::Unit, sigs, types, str_lits, mode, test_mode, md, tramps);
@@ -8870,9 +8889,7 @@ fn gen_gen_function(
     state.body.push_str(
         "  %.coro.mem_free = call ptr @llvm.coro.free(token %.coro.id, ptr %.coro.hdl)\n",
     );
-    state
-        .body
-        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
+    state.body.push_str(coro_free_ir());
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -9025,8 +9042,7 @@ fn gen_async_function(
     out.push_str(&format!(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
-    out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
+    out.push_str(coro_alloc_ir());
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     // Build a FnState configured for async-body emission. The body's
@@ -9125,9 +9141,7 @@ fn gen_async_function(
     state.body.push_str(
         "  %.coro.mem_free = call ptr @llvm.coro.free(token %.coro.id, ptr %.coro.hdl)\n",
     );
-    state
-        .body
-        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
+    state.body.push_str(coro_free_ir());
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
@@ -9480,8 +9494,7 @@ fn gen_gen_enum_method(
     out.push_str(&format!(
         "  %.coro.id = call token @llvm.coro.id(i32 {promise_align}, ptr %.coro.promise, ptr null, ptr null)\n"
     ));
-    out.push_str("  %.coro.size = call i64 @llvm.coro.size.i64()\n");
-    out.push_str("  %.coro.mem = call ptr @__cplus_coro_alloc(i64 %.coro.size)\n");
+    out.push_str(coro_alloc_ir());
     out.push_str("  %.coro.hdl = call ptr @llvm.coro.begin(token %.coro.id, ptr %.coro.mem)\n");
 
     let mut state = FnState::new(Ty::Unit, sigs, types, str_lits, mode, test_mode, md, tramps);
@@ -9550,9 +9563,7 @@ fn gen_gen_enum_method(
     state.body.push_str(
         "  %.coro.mem_free = call ptr @llvm.coro.free(token %.coro.id, ptr %.coro.hdl)\n",
     );
-    state
-        .body
-        .push_str("  call void @__cplus_coro_free(ptr %.coro.mem_free)\n");
+    state.body.push_str(coro_free_ir());
     state.body.push_str("  br label %.coro.end\n");
     state.body.push_str(".coro.end:\n");
     state.body.push_str(&coro_end_call_ir());
