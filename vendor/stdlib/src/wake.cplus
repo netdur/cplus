@@ -1,0 +1,215 @@
+// stdlib/wake.cplus — cross-thread, reactor-integrated async wakeup signal.
+//
+// `WakeSignal` is a refcounted, `Send + Sync` notification primitive built on
+// `netsys::socket_pair` (AF_UNIX on macOS/iOS/Linux/Android, loopback TCP on
+// Windows) so it participates natively in kqueue, epoll, and WSAPoll without
+// polling timers or platform-specific reactor code.
+//
+// **Control block layout (32 bytes):**
+//   0..8    on_wake_release  fn(*u8)  // invoked by thread trampolines on exit
+//   8..16   refcount         u64      // atomic refcount (last drop closes fds)
+//   16..24  signalled        u64      // atomic coalescing flag (0 = clear, 1 = set)
+//   24..28  fd_read          i32      // non-blocking read end (reactor waits here)
+//   28..32  fd_write         i32      // non-blocking write end (`wake()` writes 1 byte)
+//
+// **Lock-free wait protocol (zero lost wakeups):**
+//   Producer:
+//     1. Publish state (mutex unlock or atomic Release)
+//     2. `signal.wake()` — CAS `signalled` 0 -> 1; only the 0->1 winner writes
+//        1 byte to `fd_write`, coalescing bursts into a single syscall.
+//   Consumer:
+//     1. `signal.clear()` — drains `fd_read`, then SeqCst-stores `signalled = 0`.
+//     2. Check condition (`try_receive`, `is_finished`, ...); return if ready.
+//     3. `await signal.wait()` — returns immediately if `signalled != 0`, else
+//        parks on `#reactor_wait_read(fd_read)`.
+
+import "./atomic" as atomic;
+import "./netsys" as netsys;
+import "./option" as option;
+import "./future" as future;
+import "./reactor" as reactor;
+
+extern fn malloc(n: usize) -> *u8;
+extern fn free(p: *u8);
+
+fn _off_fn() -> usize { return 0 as usize; }
+fn _off_refcount() -> usize { return 8 as usize; }
+fn _off_signalled() -> usize { return 16 as usize; }
+fn _off_fd_read() -> usize { return 24 as usize; }
+fn _off_fd_write() -> usize { return 28 as usize; }
+fn _ctrl_bytes() -> usize { return 32 as usize; }
+
+// Raw C-ABI-compatible entry point stored at offset 0 of every control block.
+// Worker thread trampolines (codegen.rs) claim a raw control block pointer
+// from `ctx+56` on exit and call `*(ctrl + 0)(ctrl)` to wake an awaiting
+// `executor::join_worker` and release the trampoline's transferred reference.
+fn _wake_and_release_raw(ctrl: *u8) {
+    signal_raw(ctrl);
+    release_raw(ctrl);
+}
+
+// Increment the reference count on a raw control block.
+fn retain_raw(ctrl: *u8) {
+    if ctrl.is_null() { return; }
+    let rc: *u64 = { (ctrl + _off_refcount()) as *u64 };
+    let _prev: u64 = atomic::fetch_add_u64(rc, 1 as u64, atomic::Ordering::Relaxed);
+}
+
+// Decrement the reference count on a raw control block; close fds and free on
+// the 1 -> 0 transition.
+fn release_raw(ctrl: *u8) {
+    if ctrl.is_null() { return; }
+    let rc: *u64 = { (ctrl + _off_refcount()) as *u64 };
+    let prev: u64 = atomic::fetch_sub_u64(rc, 1 as u64, atomic::Ordering::AcqRel);
+    if prev == (1 as u64) {
+        let fd_r: i32 = { *((ctrl + _off_fd_read()) as *i32) };
+        let fd_w: i32 = { *((ctrl + _off_fd_write()) as *i32) };
+        let _c1: i32 = netsys::close_fd(fd_r);
+        let _c2: i32 = netsys::close_fd(fd_w);
+        { free(ctrl); }
+    }
+}
+
+// Coalescing thread-safe wake on a raw control block.
+fn signal_raw(ctrl: *u8) {
+    if ctrl.is_null() { return; }
+    let sig: *u64 = { (ctrl + _off_signalled()) as *u64 };
+    let prev: u64 = atomic::compare_exchange_u64(
+        sig, 0 as u64, 1 as u64, atomic::Ordering::SeqCst);
+    if prev == (0 as u64) {
+        let fd_w: i32 = { *((ctrl + _off_fd_write()) as *i32) };
+        var byte: u8 = 1 as u8;
+        let _n: isize = netsys::send_fd(fd_w, #addr_of(byte), 1 as usize);
+    }
+}
+
+// Allocate a fresh raw control block with refcount 1, or null on failure.
+fn alloc_raw() -> *u8 {
+    let _init: i32 = netsys::startup();
+    var fds: [i32; 2] = [0 - 1, 0 - 1];
+    let rc: i32 = { netsys::socket_pair(#addr_of(fds[0])) };
+    if rc != (0 as i32) {
+        return { 0 as *u8 };
+    }
+    if netsys::set_nonblocking(fds[0]) != (0 as i32)
+        || netsys::set_nonblocking(fds[1]) != (0 as i32)
+    {
+        let _c0: i32 = netsys::close_fd(fds[0]);
+        let _c1: i32 = netsys::close_fd(fds[1]);
+        return { 0 as *u8 };
+    }
+    let ctrl: *u8 = { malloc(_ctrl_bytes()) };
+    if ctrl.is_null() {
+        let _c0: i32 = netsys::close_fd(fds[0]);
+        let _c1: i32 = netsys::close_fd(fds[1]);
+        return { 0 as *u8 };
+    }
+    let fn_slot: *fn(*u8) = { (ctrl + _off_fn()) as *fn(*u8) };
+    let rc_slot: *u64 = { (ctrl + _off_refcount()) as *u64 };
+    let sig_slot: *u64 = { (ctrl + _off_signalled()) as *u64 };
+    let fdr_slot: *i32 = { (ctrl + _off_fd_read()) as *i32 };
+    let fdw_slot: *i32 = { (ctrl + _off_fd_write()) as *i32 };
+    { *fn_slot = _wake_and_release_raw; }
+    { *rc_slot = 1 as u64; }
+    { *sig_slot = 0 as u64; }
+    { *fdr_slot = fds[0]; }
+    { *fdw_slot = fds[1]; }
+    return ctrl;
+}
+
+// Cross-thread, reactor-integrated wakeup handle. Cheap to clone; safe to
+// send and trigger from any thread even after the receiver has dropped.
+struct WakeSignal {
+    opaque _ctrl: *u8,
+}
+
+impl WakeSignal: Send {}
+impl WakeSignal: Sync {}
+
+// Create a new wakeup signal, or `None` if fd/memory allocation fails.
+fn new() -> option::Option[WakeSignal] {
+    let ctrl: *u8 = alloc_raw();
+    if ctrl.is_null() {
+        return option::Option[WakeSignal]::None;
+    }
+    return option::Option[WakeSignal]::Some(WakeSignal { _ctrl: ctrl });
+}
+
+// Wrap an existing raw control block by taking a new strong reference.
+fn from_raw_retained(ctrl: *u8) -> WakeSignal {
+    retain_raw(ctrl);
+    return WakeSignal { _ctrl: ctrl };
+}
+
+impl WakeSignal {
+    fn clone(this) -> WakeSignal {
+        retain_raw(this._ctrl);
+        return WakeSignal { _ctrl: this._ctrl };
+    }
+
+    // Raw control block pointer for internal stdlib handoffs (e.g., attaching
+    // a wake signal to a `JoinHandle` worker trampoline).
+    fn raw_ctrl(this) -> *u8 {
+        return this._ctrl;
+    }
+
+    // Signal any current or upcoming `wait()`. Thread-safe and coalescing.
+    fn wake(this) {
+        signal_raw(this._ctrl);
+    }
+
+    // Drain any buffered wake bytes and reset the atomic flag before
+    // re-checking an external condition (step 1 of the lock-free protocol).
+    fn clear(this) {
+        let fd_r: i32 = { *((this._ctrl + _off_fd_read()) as *i32) };
+        var buf: [u8; 64] = [0 as u8; 64];
+        loop {
+            let n: isize = { netsys::recv_fd(fd_r, #addr_of(buf[0]), 64 as usize) };
+            if n <= (0 as isize) { break; }
+        }
+        let sig: *u64 = { (this._ctrl + _off_signalled()) as *u64 };
+        atomic::store_u64(sig, 0 as u64, atomic::Ordering::SeqCst);
+    }
+
+    // Suspend the current coroutine until `wake()` has been called. Returns
+    // immediately without parking if already signalled.
+    async fn wait(this) {
+        let sig: *u64 = { (this._ctrl + _off_signalled()) as *u64 };
+        if atomic::load_u64(sig, atomic::Ordering::SeqCst) != (0 as u64) {
+            return;
+        }
+        let fd_r: i32 = { *((this._ctrl + _off_fd_read()) as *i32) };
+        { #reactor_wait_read(fd_r); }
+    }
+
+    fn drop(ref this) {
+        if this._ctrl.is_not_null() {
+            release_raw(this._ctrl);
+            this._ctrl = 0 as *u8;
+        }
+    }
+}
+
+// ───────────────────────────── tests ─────────────────────────────
+
+async fn _wait_on_signal(take sig: WakeSignal) -> i32 {
+    await sig.wait();
+    return 99;
+}
+
+#[test]
+fn wake_before_wait_returns_immediately() {
+    guard let option::Option::Some(sig) = new() else { assert false; return; };
+    sig.wake();
+    assert _wait_on_signal(sig).wait() == 99;
+}
+
+#[test]
+fn wake_clear_and_rewake_resets_cleanly() {
+    guard let option::Option::Some(sig) = new() else { assert false; return; };
+    let clone: WakeSignal = sig.clone();
+    clone.wake();
+    sig.clear();
+    clone.wake();
+    assert _wait_on_signal(sig).wait() == 99;
+}

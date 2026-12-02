@@ -160,6 +160,19 @@ impl JoinHandle[O] {
         return atomic::load_u64(refct, atomic::Ordering::Acquire) == (1 as u64);
     }
 
+    // Attach a raw `WakeSignal` control block to this worker's exit hook
+    // (`ctx + 56`, the reserved slot in the cancel block). Returns true if
+    // ownership of one reference was handed to the worker trampoline; returns
+    // false if the worker has already exited (or another wake was attached),
+    // in which case the caller retains ownership of its reference.
+    fn attach_wake_raw(this, wake_ctrl: *u8) -> bool {
+        let slot: *u64 = { (this._ctx + (56 as usize)) as *u64 };
+        let addr: u64 = { #addr(wake_ctrl) as u64 };
+        let prev: u64 = atomic::compare_exchange_u64(
+            slot, 0 as u64, addr, atomic::Ordering::AcqRel);
+        return prev == (0 as u64);
+    }
+
     // Ask the worker to stop. A REQUEST, never a kill: the worker observes
     // it at its next `thread::cancelled()` check or cancellable blocking
     // call, runs its drops and `defer`s, and returns on the ordinary path —
@@ -295,6 +308,12 @@ fn _verb_lock(rec: *u8) {
 fn _verb_unlock(rec: *u8) {
     let lp: *u64 = { (rec + _c_off_verb_lock()) as *u64 };
     atomic::store_u64(lp, 0 as u64, atomic::Ordering::Release);
+}
+
+// True when this thread has a worker cancel block installed (i.e. it was
+// spawned by `thread::spawn*` and can receive `JoinHandle::cancel`).
+fn has_cancel_slot() -> bool {
+    return { #cancel_get_slot() }.is_not_null();
 }
 
 // True when this thread's work has been asked to stop. A bare atomic load:

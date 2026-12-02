@@ -8846,6 +8846,14 @@ usage:
   --kind cli        a program with a `fn main` that prints. The default for a
                     project that names no platform, and for desktop platforms.
 
+  --kind service    an async HTTP/1.1 + typed JSON service using `http_server`,
+                    `http`, `json`, and derived `codec::{Encode, Decode}`, plus
+                    an offline loopback `#[test] async fn`.
+
+  --kind mcp        a Streamable-HTTP + stdio MCP server using `mcp`,
+                    `http_server`, `json`, and derived `codec::{Encode, Decode,
+                    Schema}` with automatic JSON Schema validation + loopback test.
+
   --kind gui        a facet APP: src/app.cplus (one screen, shared by every
                     platform named), one entry per platform, and the backend's
                     full dependency closure in the manifest — no hand edits
@@ -8889,6 +8897,8 @@ android: + android/AndroidManifest.xml
 enum InitKind {
     Cli,
     Gui,
+    Service,
+    Mcp,
 }
 
 /// `cpc init [--kind K] [--platform P]... [NAME]`.
@@ -8921,9 +8931,11 @@ fn run_init(args: &[OsString]) -> ExitCode {
                 kind = match a.to_str() {
                     Some("cli") => Some(InitKind::Cli),
                     Some("gui") => Some(InitKind::Gui),
+                    Some("service") => Some(InitKind::Service),
+                    Some("mcp") => Some(InitKind::Mcp),
                     other => {
                         eprintln!(
-                            "cpc init: unknown kind `{}`; one of: cli, gui",
+                            "cpc init: unknown kind `{}`; one of: cli, gui, service, mcp",
                             other.unwrap_or("<non-utf8>")
                         );
                         return ExitCode::FAILURE;
@@ -9108,11 +9120,11 @@ fn run_init(args: &[OsString]) -> ExitCode {
             }
             true
         }
-        Some(InitKind::Cli) => {
+        Some(InitKind::Cli | InitKind::Service | InitKind::Mcp) => {
             if ios {
                 eprintln!(
-                    "cpc init: --kind cli cannot be combined with --platform ios — iOS has no\n\
-                     console and no window a `fn main` could open, so a printing entry is a\n\
+                    "cpc init: --kind cli/service/mcp cannot be combined with --platform ios — iOS has no\n\
+                     console and no window a `fn main` could open, so a server/CLI entry is a\n\
                      black rectangle on a phone. Drop --kind, or drop --platform ios."
                 );
                 return ExitCode::FAILURE;
@@ -9236,7 +9248,7 @@ fn run_init(args: &[OsString]) -> ExitCode {
     let manifest_toml = if gui {
         let closures: String = backed.iter().map(|p| backend_deps(p)).collect();
         format!(
-            "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\napp_id  = \"{app_id}\"\n\n\
+            "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\napp_id  = \"{app_id}\"\n\n\
              {sections}[dependencies]\n\
              stdlib        = \"*\"\n\
              facet         = \"*\"\n\
@@ -9244,15 +9256,208 @@ fn run_init(args: &[OsString]) -> ExitCode {
              flex_layout   = \"*\"\n\
              events        = \"*\"\n{closures}"
         )
+    } else if matches!(kind, Some(InitKind::Service)) {
+        format!(
+            "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\napp_id  = \"{app_id}\"\n\n\
+             [policy]\n\
+             allow-licenses       = [\"MIT\", \"Apache-2.0\", \"BSL-1.0\", \"BSD-3-Clause\"]\n\
+             deny-missing-license = true\n\n\
+             {sections}[dependencies]\n\
+             stdlib      = \"*\"\n\
+             json        = \"*\"\n\
+             http        = \"*\"\n\
+             http_server = \"*\"\n\n\
+             [macos.dependencies]\n\
+             objc = \"*\"\n\n\
+             [ios.dependencies]\n\
+             objc = \"*\"\n\n\
+             [android.dependencies]\n\
+             jni = \"*\"\n"
+        )
+    } else if matches!(kind, Some(InitKind::Mcp)) {
+        format!(
+            "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\napp_id  = \"{app_id}\"\n\n\
+             [policy]\n\
+             allow-licenses       = [\"MIT\", \"Apache-2.0\", \"BSL-1.0\", \"BSD-3-Clause\"]\n\
+             deny-missing-license = true\n\n\
+             {sections}[dependencies]\n\
+             stdlib      = \"*\"\n\
+             json        = \"*\"\n\
+             http        = \"*\"\n\
+             http_server = \"*\"\n\
+             mcp         = \"*\"\n\n\
+             [macos.dependencies]\n\
+             objc = \"*\"\n\n\
+             [ios.dependencies]\n\
+             objc = \"*\"\n\n\
+             [android.dependencies]\n\
+             jni = \"*\"\n"
+        )
     } else {
         format!(
-            "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\napp_id  = \"{app_id}\"\n\n\
+            "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\napp_id  = \"{app_id}\"\n\n\
              {sections}[dependencies]\nstdlib = \"*\"\n"
         )
     };
 
-    let desktop_main = "import \"stdlib/io\" as io;\n\n\
-         fn main() -> i32 {\n    io::println(\"hello from C+\");\n    return 0;\n}\n";
+    let service_main = format!(
+        "// {proj_name} — async HTTP/1.1 + typed JSON service.\n\n\
+         import \"stdlib/io\" as io;\n\
+         import \"stdlib/text\" as text;\n\
+         import \"stdlib/option\" as option;\n\
+         import \"stdlib/result\" as result;\n\
+         import \"stdlib/status\" as status;\n\
+         import \"stdlib/codec\" as codec;\n\
+         import \"stdlib/net\" as net;\n\
+         import \"stdlib/wake\" as wake;\n\
+         import \"stdlib/executor\" as executor;\n\
+         import \"http/http\" as http;\n\
+         import \"http_server/http_server\" as http_server;\n\n\
+         struct EchoRequest {{\n\
+         \x20   message: text::Text,\n\
+         }}\n\
+         impl EchoRequest: codec::Encode {{}}\n\
+         impl EchoRequest: codec::Decode {{}}\n\n\
+         struct EchoResponse {{\n\
+         \x20   echoed: text::Text,\n\
+         }}\n\
+         impl EchoResponse: codec::Encode {{}}\n\
+         impl EchoResponse: codec::Decode {{}}\n\n\
+         fn health(_req: http_server::ServerRequest, _ctx: *u8) -> http_server::ServerResponse {{\n\
+         \x20   return http_server::ServerResponse::ok(\"ok\");\n\
+         }}\n\n\
+         fn echo(req: http_server::ServerRequest, _ctx: *u8) -> http_server::ServerResponse {{\n\
+         \x20   guard let result::Result::Ok(body) = req.decode_json::[EchoRequest]() else {{\n\
+         \x20       return http_server::ServerResponse::bad_request(\"invalid JSON\");\n\
+         \x20   }};\n\
+         \x20   return http_server::ServerResponse::json::[EchoResponse](EchoResponse {{ echoed: body.message.clone() }});\n\
+         }}\n\n\
+         fn build_router() -> http_server::Router {{\n\
+         \x20   var router: http_server::Router = http_server::Router::new();\n\
+         \x20   let _r1: status::Status = router.get(\"/health\", health);\n\
+         \x20   let _r2: status::Status = router.post(\"/v1/echo\", echo);\n\
+         \x20   return router;\n\
+         }}\n\n\
+         async fn main() -> i32 {{\n\
+         \x20   var router: http_server::Router = build_router();\n\
+         \x20   guard let option::Option::Some(shutdown) = wake::new() else {{ return 1; }};\n\
+         \x20   io::println(\"listening on http://127.0.0.1:8080\");\n\
+         \x20   let _s: result::Result[bool, result::IoError] =\n\
+         \x20       await http_server::serve(\"127.0.0.1\".to_text(), 8080 as u16, #addr_of(router), shutdown);\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         async fn _serve_bg(take l: net::TcpListener, r: *http_server::Router, take s: wake::WakeSignal) -> bool {{\n\
+         \x20   await http_server::serve_listener(l, r, s);\n\
+         \x20   return true;\n\
+         }}\n\n\
+         #[test]\n\
+         async fn service_health_and_echo_smoke_test() {{\n\
+         \x20   var router: http_server::Router = build_router();\n\
+         \x20   guard let result::Result::Ok(listener) = net::TcpListener::bind(\"127.0.0.1\", 0 as u16) else {{ assert false; return; }};\n\
+         \x20   let port: u16 = listener.local_port();\n\
+         \x20   guard let option::Option::Some(shutdown) = wake::new() else {{ assert false; return; }};\n\
+         \x20   var tasks: executor::TaskSet[bool] = executor::TaskSet[bool]::new();\n\
+         \x20   let _p: status::Status = tasks.push(_serve_bg(listener, #addr_of(router), shutdown.clone()));\n\n\
+         \x20   let url: text::Text = \"http://127.0.0.1:${{port}}/v1/echo\";\n\
+         \x20   var req: http::Request = http::Request::new(url.view(), method: http::Method::Post);\n\
+         \x20   let _j: status::Status = req.set_json::[EchoRequest](EchoRequest {{ message: \"hello\".to_text() }});\n\
+         \x20   guard let result::Result::Ok(st) = await http::open_stream(req) else {{ assert false; return; }};\n\
+         \x20   guard let result::Result::Ok(resp) = await st.collect() else {{ assert false; return; }};\n\
+         \x20   assert resp.status == 200;\n\
+         \x20   guard let result::Result::Ok(out) = resp.decode_json::[EchoResponse]() else {{ assert false; return; }};\n\
+         \x20   assert out.echoed.equals(\"hello\");\n\n\
+         \x20   shutdown.wake();\n\
+         \x20   let _done: option::Option[bool] = await tasks.next();\n\
+         }}\n"
+    );
+
+    let mcp_main = format!(
+        "// {proj_name} — Streamable-HTTP MCP server with auto-derived JSON Schema.\n\n\
+         import \"stdlib/io\" as io;\n\
+         import \"stdlib/text\" as text;\n\
+         import \"stdlib/option\" as option;\n\
+         import \"stdlib/result\" as result;\n\
+         import \"stdlib/status\" as status;\n\
+         import \"stdlib/codec\" as codec;\n\
+         import \"stdlib/net\" as net;\n\
+         import \"stdlib/wake\" as wake;\n\
+         import \"stdlib/executor\" as executor;\n\
+         import \"json/json\" as json;\n\
+         import \"http_server/http_server\" as http_server;\n\
+         import \"mcp/mcp\" as mcp;\n\n\
+         #[doc(\"Add two 64-bit integers\")]\n\
+         struct AddInput {{\n\
+         \x20   #[doc(\"First addend\")]\n\
+         \x20   a: i64,\n\
+         \x20   #[doc(\"Second addend\")]\n\
+         \x20   b: i64,\n\
+         }}\n\
+         impl AddInput: codec::Encode {{}}\n\
+         impl AddInput: codec::Decode {{}}\n\
+         impl AddInput: codec::Schema {{}}\n\n\
+         struct AddOutput {{\n\
+         \x20   sum: i64,\n\
+         }}\n\
+         impl AddOutput: codec::Encode {{}}\n\
+         impl AddOutput: codec::Decode {{}}\n\n\
+         fn handle_add(args: json::Value, _ctx: *u8) -> mcp::ToolCallResult {{\n\
+         \x20   guard let result::Result::Ok(inp) = json::decode_from_value::[AddInput](args) else {{\n\
+         \x20       return mcp::text_result(\"invalid arguments\", is_error: true);\n\
+         \x20   }};\n\
+         \x20   return mcp::json_result::[AddOutput](AddOutput {{ sum: inp.a +% inp.b }});\n\
+         }}\n\n\
+         fn build_mcp_server() -> mcp::McpServer {{\n\
+         \x20   var srv: mcp::McpServer = mcp::McpServer::new(\"{proj_name}\", \"0.0.1\");\n\
+         \x20   let _r: status::Status = srv.register_tool_with_schema::[AddInput](\n\
+         \x20       \"add\",\n\
+         \x20       \"Add two integers\",\n\
+         \x20       handle_add,\n\
+         \x20   );\n\
+         \x20   return srv;\n\
+         }}\n\n\
+         async fn main() -> i32 {{\n\
+         \x20   var srv: mcp::McpServer = build_mcp_server();\n\
+         \x20   var router: http_server::Router = http_server::Router::new();\n\
+         \x20   let _m: status::Status = mcp::mount_streamable_http(router, \"/mcp\", #addr_of(srv));\n\
+         \x20   guard let option::Option::Some(shutdown) = wake::new() else {{ return 1; }};\n\
+         \x20   io::println(\"MCP server listening on http://127.0.0.1:8080/mcp\");\n\
+         \x20   let _s: result::Result[bool, result::IoError] =\n\
+         \x20       await http_server::serve(\"127.0.0.1\".to_text(), 8080 as u16, #addr_of(router), shutdown);\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         async fn _serve_bg(take l: net::TcpListener, r: *http_server::Router, take s: wake::WakeSignal) -> bool {{\n\
+         \x20   await http_server::serve_listener(l, r, s);\n\
+         \x20   return true;\n\
+         }}\n\n\
+         #[test]\n\
+         async fn mcp_server_roundtrip_smoke_test() {{\n\
+         \x20   var srv: mcp::McpServer = build_mcp_server();\n\
+         \x20   var router: http_server::Router = http_server::Router::new();\n\
+         \x20   let _m: status::Status = mcp::mount_streamable_http(router, \"/mcp\", #addr_of(srv));\n\
+         \x20   guard let result::Result::Ok(listener) = net::TcpListener::bind(\"127.0.0.1\", 0 as u16) else {{ assert false; return; }};\n\
+         \x20   let port: u16 = listener.local_port();\n\
+         \x20   guard let option::Option::Some(shutdown) = wake::new() else {{ assert false; return; }};\n\
+         \x20   var tasks: executor::TaskSet[bool] = executor::TaskSet[bool]::new();\n\
+         \x20   let _p: status::Status = tasks.push(_serve_bg(listener, #addr_of(router), shutdown.clone()));\n\n\
+         \x20   let endpoint: text::Text = \"http://127.0.0.1:${{port}}/mcp\";\n\
+         \x20   var client: mcp::McpClient = mcp::McpClient::new(endpoint.view());\n\
+         \x20   guard let result::Result::Ok(_init) = await client.initialize(\"smoke\".to_text(), \"0.1.0\".to_text()) else {{ assert false; return; }};\n\
+         \x20   guard let result::Result::Ok(res) = await client.call_tool::[AddInput](\"add\".to_text(), AddInput {{ a: 20 as i64, b: 22 as i64 }}) else {{ assert false; return; }};\n\
+         \x20   assert !res.is_error;\n\
+         \x20   guard let option::Option::Some(c0) = res.content.at_ptr(0 as usize) else {{ assert false; return; }};\n\
+         \x20   assert {{ (*c0).text.contains(\"42\") }};\n\n\
+         \x20   shutdown.wake();\n\
+         \x20   let _done: option::Option[bool] = await tasks.next();\n\
+         }}\n"
+    );
+
+    let desktop_main = match kind {
+        Some(InitKind::Service) => service_main,
+        Some(InitKind::Mcp) => mcp_main,
+        _ => "import \"stdlib/io\" as io;\n\n\
+             fn main() -> i32 {\n    io::println(\"hello from C+\");\n    return 0;\n}\n"
+            .to_string(),
+    };
     // The external-builder shape: a stable, unmangled C symbol in the
     // generated header, which is how an app bundle's own `main` reaches C+
     // code (see examples/facet_gallery_ios and examples/DEPLOYING.md).

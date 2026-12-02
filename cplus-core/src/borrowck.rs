@@ -124,16 +124,25 @@ impl Place {
         }
         let a = &self.projections;
         let b = &other.projections;
-        if a == b {
-            return PlaceOverlap::Same;
+        let proj_matches = |p1: &Projection, p2: &Projection| match (p1, p2) {
+            (Projection::AnyIndex, Projection::Index(_))
+            | (Projection::Index(_), Projection::AnyIndex)
+            | (Projection::AnyIndex, Projection::AnyIndex) => true,
+            _ => p1 == p2,
+        };
+        let min_len = a.len().min(b.len());
+        for i in 0..min_len {
+            if !proj_matches(&a[i], &b[i]) {
+                return PlaceOverlap::Disjoint;
+            }
         }
-        if a.len() < b.len() && b.starts_with(a) {
-            return PlaceOverlap::Contains;
+        if a.len() == b.len() {
+            PlaceOverlap::Same
+        } else if a.len() < b.len() {
+            PlaceOverlap::Contains
+        } else {
+            PlaceOverlap::Contained
         }
-        if b.len() < a.len() && a.starts_with(b) {
-            return PlaceOverlap::Contained;
-        }
-        PlaceOverlap::Disjoint
     }
 
     /// True iff this place and `other` are aliasing — Same / Contains /
@@ -191,6 +200,7 @@ impl PlaceState {
             (BorrowedExclusive(a), BorrowedExclusive(b)) if a == b => BorrowedExclusive(a.clone()),
             (BorrowedExclusive(_), BorrowedExclusive(_)) => MaybePartial,
             (BorrowedExclusive(_), _) | (_, BorrowedExclusive(_)) => MaybePartial,
+            (BorrowedShared(_), Moved) | (Moved, BorrowedShared(_)) => MaybePartial,
             (BorrowedShared(n), _) | (_, BorrowedShared(n)) => BorrowedShared(*n),
         }
     }
@@ -372,6 +382,9 @@ impl CopyOracle {
             TypeKind::Slice(inner) => Self::type_mentions_param(inner, name, stored),
             TypeKind::Array { elem, .. } => Self::type_mentions_param(elem, name, stored),
             TypeKind::RawPtr(inner) => Self::type_mentions_param(inner, name, stored),
+            TypeKind::Tuple(elems) => elems
+                .iter()
+                .any(|e| Self::type_mentions_param(e, name, stored)),
             _ => false,
         }
     }
@@ -625,6 +638,7 @@ impl CopyOracle {
                     None => args.iter().any(|a| self.type_contains_view(a)),
                 }
             }
+            TypeKind::Tuple(elems) => elems.iter().any(|e| self.type_contains_view(e)),
             _ => false,
         }
     }
@@ -653,16 +667,22 @@ impl CopyOracle {
         match &ty.kind {
             TypeKind::Path(name) => self.types.get(name).map(|i| i.is_drop).unwrap_or(false),
             // A generic base with a destructor has one for every
-            // instantiation (`Vec[i32]`, `Vec[str]`); the type args cannot
-            // take it away.
-            TypeKind::Generic { name, .. } => {
-                self.types.get(name).map(|i| i.is_drop).unwrap_or(false)
+            // instantiation (`Vec[i32]`, `Vec[str]`); a non-Drop generic
+            // (`Wrap[Scope]`, `Option[Scope]`) also has a destructor whenever
+            // any stored type argument has one.
+            TypeKind::Generic { name, args } => {
+                if self.types.get(name).map(|i| i.is_drop).unwrap_or(false) {
+                    return true;
+                }
+                match self.generic_param_stored.get(name) {
+                    Some(stored) => args.iter().enumerate().any(|(i, a)| {
+                        stored.get(i).copied().unwrap_or(true) && self.type_has_drop(a)
+                    }),
+                    None => args.iter().any(|a| self.type_has_drop(a)),
+                }
             }
             TypeKind::Array { elem, .. } => self.type_has_drop(elem),
-            // Views, raw pointers and fn pointers own nothing and drop
-            // nothing; a tuple's shape is not resolved here, so stay
-            // conservative-in-the-permissive-direction and let the existing
-            // scope-exit release handle it.
+            TypeKind::Tuple(elems) => elems.iter().any(|e| self.type_has_drop(e)),
             _ => false,
         }
     }
@@ -682,24 +702,16 @@ impl CopyOracle {
                 self.types.get(name).map(|i| !i.is_copy).unwrap_or(false)
             }
             TypeKind::Array { elem, .. } => self.definitely_non_copy(elem),
-            // Slice 6BC.5: region annotation is transparent for Copy
-            // classification — a borrow-region type is Copy iff T is.
-            // (The `borrow A T` source syntax is retired; this arm is now
-            // unreachable from source but kept for the type's invariants.)
-            // Slice 7GEN.5c: generic instantiation in type position.
-            // Borrowck runs *before* monomorphize, so `Pair[i32, bool]`
-            // still appears here. A generic base that is a **Drop** type is
-            // unconditionally non-Copy regardless of its type args (the
-            // destructor makes it non-Copy no matter what `T` is), so we can
-            // answer definitively — this is what lets Rule E-VIEW / move
-            // tracking fire for `Vec[i32]` (a `Vec` slice view must pin the
-            // owner; moving/reallocating it under a live slice is a UAF).
-            // For a **non-Drop** generic (`Pair[i32, bool]`) Copy-ness still
-            // depends on the type args, which monomorphize resolves later, so
-            // stay conservative (return false) to avoid a false non-Copy
-            // verdict on what may be a Copy instantiation.
-            TypeKind::Generic { name, .. } => {
-                self.types.get(name).map(|i| i.is_drop).unwrap_or(false)
+            TypeKind::Generic { name, args } => {
+                if self.types.get(name).map(|i| i.is_drop || !i.is_copy).unwrap_or(false) {
+                    return true;
+                }
+                match self.generic_param_stored.get(name) {
+                    Some(stored) => args.iter().enumerate().any(|(i, a)| {
+                        stored.get(i).copied().unwrap_or(true) && self.definitely_non_copy(a)
+                    }),
+                    None => args.iter().any(|a| self.definitely_non_copy(a)),
+                }
             }
             // Slice 10.FFI.1: raw pointers are Copy.
             TypeKind::RawPtr(_) => false,
@@ -707,11 +719,7 @@ impl CopyOracle {
             TypeKind::FnPtr { .. } => false,
             // Phase 11 polish: slice type — fat-pointer view, Copy.
             TypeKind::Slice(_) => false,
-            // v0.0.5 Phase 3 Slice 3B: tuple type. Same conservative
-            // shape as `Generic` — the synthesized tuple struct's
-            // Copy-ness depends on its element types; defer to sema's
-            // computed flag after monomorphize lowers this to a Path.
-            TypeKind::Tuple(_) => false,
+            TypeKind::Tuple(elems) => elems.iter().any(|e| self.definitely_non_copy(e)),
         }
     }
 
@@ -719,7 +727,7 @@ impl CopyOracle {
         let ty = self.resolve_alias(ty);
         match &ty.kind {
             TypeKind::Path(name) => {
-                if is_primitive_name(name) {
+                if name == "str" || is_primitive_name(name) {
                     return true;
                 }
                 self.types.get(name).map(|i| i.is_copy).unwrap_or(true)
@@ -728,15 +736,25 @@ impl CopyOracle {
             TypeKind::RawPtr(_) => true,
             // Slice 11.FN_PTR: function pointers are Copy.
             TypeKind::FnPtr { .. } => true,
-            // Slice 7GEN.5c: conservative — assume non-Copy. Real Copy-ness
-            // is determined after monomorphize substitutes args into the
-            // template's fields.
-            TypeKind::Generic { .. } => false,
+            // Instantiated generic: Copy iff the base type is known, Copy, and
+            // non-Drop, and every stored type argument is Copy.
+            TypeKind::Generic { name, args } => {
+                let Some(info) = self.types.get(name) else {
+                    return false;
+                };
+                if info.is_drop || !info.is_copy {
+                    return false;
+                }
+                match self.generic_param_stored.get(name) {
+                    Some(stored) => args.iter().enumerate().all(|(i, a)| {
+                        !stored.get(i).copied().unwrap_or(true) || self.is_type_copy_internal(a)
+                    }),
+                    None => args.iter().all(|a| self.is_type_copy_internal(a)),
+                }
+            }
             // Phase 11 polish: slice type — fat pointer, Copy.
             TypeKind::Slice(_) => true,
-            // v0.0.5 Phase 3 Slice 3B: tuple type — same conservative
-            // assumption as Generic until lowered to a Path.
-            TypeKind::Tuple(_) => false,
+            TypeKind::Tuple(elems) => elems.iter().all(|e| self.is_type_copy_internal(e)),
         }
     }
 }
@@ -938,8 +956,13 @@ struct FnEntry {
     /// (a real move, no tie).
     param_tys: Vec<Type>,
     /// A free fn's own generic parameter names (`new[T]` → `["T"]`), for
-    /// `generic_ret_positions`. Empty for methods and non-generic fns.
+    /// `generic_ret_positions`. For methods of a generic impl, holds the
+    /// method's own `impl` block target generic parameter names (`impl Box[U]`
+    /// → `["U"]`) plus method generic params.
     generic_names: Vec<String>,
+    /// Per-method impl-block target generic param names (so a second
+    /// `impl Box[U]` after `impl Box[T]` substitutes `U`, not `T`).
+    impl_generic_params: Vec<String>,
     /// A body-less declaration (a `lib/include` header). `cpc headers` ships
     /// the body of every method and free fn whose return carries a
     /// borrow-position parameter (`computed_flow_sites`), so a STRIPPED one
@@ -1026,7 +1049,13 @@ fn param_is_effective_move(
     // is caught. Non-Drop generics still answer `false` there, which is where
     // the generic-param arm below takes over.
     p.is_take
-        && matches!(&p.ty.kind, TypeKind::Path(_) | TypeKind::Generic { .. })
+        && matches!(
+            &p.ty.kind,
+            TypeKind::Path(_)
+                | TypeKind::Generic { .. }
+                | TypeKind::Array { .. }
+                | TypeKind::Tuple(_)
+        )
         && (oracle.definitely_non_copy(&p.ty) || type_mentions_name(&p.ty, generic_names))
 }
 
@@ -1058,6 +1087,7 @@ fn type_mentions_name(t: &Type, names: &[String]) -> bool {
         }
         TypeKind::Slice(inner) | TypeKind::RawPtr(inner) => type_mentions_name(inner, names),
         TypeKind::Array { elem, .. } => type_mentions_name(elem, names),
+        TypeKind::Tuple(elems) => elems.iter().any(|e| type_mentions_name(e, names)),
         _ => false,
     }
 }
@@ -1162,7 +1192,7 @@ impl SigTable {
                             param_muts: f.params.iter().map(|p| p.is_ref).collect(),
                             computed_detaches: Vec::new(),
                             async_frame_borrows: async_frame_borrows(
-                                f.is_async,
+                                f.is_async || f.is_gen,
                                 &f.params,
                                 oracle,
                             ),
@@ -1173,7 +1203,10 @@ impl SigTable {
                             param_view_flags: f
                                 .params
                                 .iter()
-                                .map(|p| oracle.type_contains_view(&p.ty))
+                                .map(|p| {
+                                    oracle.type_contains_view(&p.ty)
+                                        || (!p.is_take && oracle.definitely_non_copy(&p.ty))
+                                })
                                 .collect(),
                             computed_keeps: Vec::new(),
                             computed_ref_flows: Vec::new(),
@@ -1196,6 +1229,7 @@ impl SigTable {
                             param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
                             ret_ty: f.return_type.clone(),
                             generic_names: generic_names.clone(),
+                            impl_generic_params: Vec::new(),
                             is_declaration: f.is_declaration,
                         },
                     );
@@ -1289,11 +1323,11 @@ impl SigTable {
                                 param_muts: m.params.iter().map(|p| p.is_ref).collect(),
                                 computed_detaches: Vec::new(),
                                 async_frame_borrows: async_frame_borrows(
-                                    m.is_async,
+                                    m.is_async || m.is_gen,
                                     &m.params,
                                     oracle,
                                 ),
-                                async_frame_borrows_receiver: m.is_async
+                                async_frame_borrows_receiver: (m.is_async || m.is_gen)
                                     && matches!(
                                         m.receiver,
                                         Some(crate::ast::Receiver::Read)
@@ -1305,7 +1339,10 @@ impl SigTable {
                                 param_view_flags: m
                                     .params
                                     .iter()
-                                    .map(|p| oracle.type_contains_view(&p.ty))
+                                    .map(|p| {
+                                        oracle.type_contains_view(&p.ty)
+                                            || (!p.is_take && oracle.definitely_non_copy(&p.ty))
+                                    })
                                     .collect(),
                                 computed_keeps: Vec::new(),
                                 computed_ref_flows: Vec::new(),
@@ -1322,7 +1359,12 @@ impl SigTable {
                                 }),
                                 param_tys: m.params.iter().map(|p| p.ty.clone()).collect(),
                                 ret_ty: m.return_type.clone(),
-                                generic_names: Vec::new(),
+                                generic_names: generic_names.clone(),
+                                impl_generic_params: b
+                                    .target_generic_params
+                                    .iter()
+                                    .map(|g| g.name.name.clone())
+                                    .collect(),
                                 is_declaration: m.is_declaration,
                             },
                         );
@@ -1448,14 +1490,13 @@ fn generic_ret_positions(
     oracle: &CopyOracle,
     arg_may_be_view: &dyn Fn(usize) -> bool,
 ) -> Vec<usize> {
-    if entry.return_borrow.is_some() || entry.generic_names.is_empty() {
+    if entry.generic_names.is_empty() {
         return Vec::new();
     }
-    if !entry
-        .ret_ty
-        .as_ref()
-        .is_some_and(|t| type_mentions_name(t, &entry.generic_names))
-    {
+    let ret_ok = entry.ret_ty.as_ref().is_some_and(|t| {
+        type_mentions_name(t, &entry.generic_names) || oracle.type_contains_view(t)
+    });
+    if !ret_ok {
         return Vec::new();
     }
     let map: Option<HashMap<String, Type>> = (type_args.len() == entry.generic_names.len())
@@ -1475,8 +1516,13 @@ fn generic_ret_positions(
             if !type_mentions_name(t, &entry.generic_names) {
                 return false;
             }
+            let is_take = entry.param_moves.get(*i).copied().unwrap_or(false);
             match &map {
-                Some(m) => oracle.type_contains_view(&subst_type(t, m)),
+                Some(m) => {
+                    let sub = subst_type(t, m);
+                    oracle.type_contains_view(&sub)
+                        || (!is_take && oracle.definitely_non_copy(&sub))
+                }
                 None => arg_may_be_view(*i),
             }
         })
@@ -1510,7 +1556,10 @@ fn method_ret_param_positions(
     let Some(ret) = entry.ret_ty.as_ref() else {
         return Vec::new();
     };
-    if !(oracle.type_contains_view(ret) || !oracle.is_copy(ret)) {
+    if !(oracle.type_contains_view(ret)
+        || !oracle.is_copy(ret)
+        || type_mentions_name(ret, &entry.generic_names))
+    {
         return Vec::new();
     }
     let bits = entry
@@ -1644,7 +1693,19 @@ fn subst_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
             len_name: len_name.clone(),
             len_expr: len_expr.clone(),
         },
-        other => other.clone(),
+        TypeKind::Tuple(elems) => TypeKind::Tuple(elems.iter().map(|e| subst_type(e, map)).collect()),
+        TypeKind::RawPtr(inner) => TypeKind::RawPtr(Box::new(subst_type(inner, map))),
+        TypeKind::FnPtr {
+            params,
+            param_takes,
+            param_refs,
+            return_type,
+        } => TypeKind::FnPtr {
+            params: params.iter().map(|p| subst_type(p, map)).collect(),
+            param_takes: param_takes.clone(),
+            param_refs: param_refs.clone(),
+            return_type: return_type.as_ref().map(|r| Box::new(subst_type(r, map))),
+        },
     };
     Type {
         kind,
@@ -1898,24 +1959,61 @@ impl<'a> FlowCtx<'a> {
                         name: method,
                     } => {
                         let rtaint = self.expr_taint(receiver);
-                        let recv_root = place_from_expr(receiver).map(|p| p.root);
-                        let recv_ty = match recv_root.as_deref() {
-                            Some(r) if Self::is_receiver_root(r) => {
-                                self.types.get("self").cloned()
-                            }
-                            Some(r) => self.types.get(r).cloned(),
+                        let recv_place = place_from_expr(receiver);
+                        let recv_root = recv_place.as_ref().map(|p| p.root.clone());
+                        // Resolve the receiver's type walking any field
+                        // projections (`this.inner.set(k)` resolves to `Inner`,
+                        // not `Outer`).
+                        let mut recv_decl_ty = match recv_root.as_deref() {
+                            Some(r) if Self::is_receiver_root(r) => self
+                                .decl_types
+                                .get("self")
+                                .cloned()
+                                .or_else(|| {
+                                    self.types.get("self").map(|n| Type {
+                                        kind: TypeKind::Path(n.clone()),
+                                        span: Span::new(0, 0),
+                                    })
+                                }),
+                            Some(r) => self.decl_types.get(r).cloned().or_else(|| {
+                                self.types.get(r).map(|n| Type {
+                                    kind: TypeKind::Path(n.clone()),
+                                    span: Span::new(0, 0),
+                                })
+                            }),
                             None => None,
                         };
-                        // The WRITTEN receiver type, type arguments intact:
-                        // what `Vec[str]` keeps and what `Vec[Text]` keeps
-                        // differ, and only the substituted form can say.
-                        let recv_decl_ty = match recv_root.as_deref() {
-                            Some(r) if Self::is_receiver_root(r) => {
-                                self.decl_types.get("self").cloned()
+                        if let Some(place) = &recv_place {
+                            for proj in &place.projections {
+                                let Projection::Field(fname) = proj else {
+                                    recv_decl_ty = None;
+                                    break;
+                                };
+                                let Some(cur) = recv_decl_ty.as_ref() else {
+                                    break;
+                                };
+                                let base = match &cur.kind {
+                                    TypeKind::Path(n) | TypeKind::Generic { name: n, .. } => {
+                                        base_type_name(n)
+                                    }
+                                    _ => {
+                                        recv_decl_ty = None;
+                                        break;
+                                    }
+                                };
+                                recv_decl_ty = self
+                                    .sigs
+                                    .struct_fields
+                                    .get(base)
+                                    .and_then(|fs| fs.get(fname).cloned());
                             }
-                            Some(r) => self.decl_types.get(r).cloned(),
-                            None => None,
-                        };
+                        }
+                        let recv_ty = recv_decl_ty.as_ref().and_then(|t| match &t.kind {
+                            TypeKind::Path(n) | TypeKind::Generic { name: n, .. } => {
+                                Some(base_type_name(n).to_string())
+                            }
+                            _ => None,
+                        });
                         let entry =
                             recv_ty.and_then(|t| self.sigs.method_entry(&t, &method.name));
                         if let Some(entry) = entry {
@@ -1980,28 +2078,79 @@ impl<'a> FlowCtx<'a> {
                         0
                     }
                     ExprKind::Ident(name) => match self.sigs.fns.get(name) {
-                        Some(entry) => match entry.computed_ret_flow {
-                            Some(bits) => arg_taints
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, _)| *i < 64 && bits & (1u64 << *i) != 0)
-                                .fold(0, |a, (_, t)| a | t),
-                            // A header declaration transports nothing: `cpc
-                            // headers` ships the body of every free fn whose
-                            // return carries a borrowed parameter
-                            // (`computed_flow_sites`), so a stripped one
-                            // carries none. Treating it as conservative made
-                            // `text::from_str` — a copy — a keeper of its
-                            // argument whenever stdlib was prebuilt
-                            // (bugs/closed/a-prebuilt-stdlib-makes-from-str-keep-its-argument.md).
-                            None if entry.is_declaration => 0,
-                            None if entry.ret_view => {
-                                arg_taints.iter().fold(0, |a, t| a | t)
+                        Some(entry) => {
+                            // Propagate transitive `computed_ref_flows` (src -> ref dst)
+                            // so wrappers like `put_outer(h, k) { put_in(h, k); }`
+                            // export their ref-param flows too.
+                            for &(src, dst) in &entry.computed_ref_flows {
+                                let src_taint = arg_taints.get(src).copied().unwrap_or(0);
+                                if src_taint != 0 {
+                                    if let Some(dst_arg) = args.get(dst) {
+                                        if let Some(dst_root) =
+                                            place_from_expr(dst_arg).map(|p| p.root)
+                                        {
+                                            if Self::is_receiver_root(&dst_root) {
+                                                self.receiver_bits |= src_taint;
+                                            } else {
+                                                *self.taint.entry(dst_root).or_insert(0) |=
+                                                    src_taint;
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            None => 0,
-                        },
+                            match entry.computed_ret_flow {
+                                Some(bits) => arg_taints
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| *i < 64 && bits & (1u64 << *i) != 0)
+                                    .fold(0, |a, (_, t)| a | t),
+                                // A header declaration transports nothing: `cpc
+                                // headers` ships the body of every free fn whose
+                                // return carries a borrowed parameter
+                                // (`computed_flow_sites`), so a stripped one
+                                // carries none. Treating it as conservative made
+                                // `text::from_str` — a copy — a keeper of its
+                                // argument whenever stdlib was prebuilt
+                                // (bugs/closed/a-prebuilt-stdlib-makes-from-str-keep-its-argument.md).
+                                None if entry.is_declaration => 0,
+                                None if entry.ret_view => {
+                                    arg_taints.iter().fold(0, |a, t| a | t)
+                                }
+                                None => 0,
+                            }
+                        }
                         None => 0,
                     },
+                    ExprKind::Path { segments } => {
+                        // Non-generic enum constructors (`MaybeStr::Some(s)`) and
+                        // struct associated fns (`Holder::from(s)`) transport
+                        // their arguments' taint into the constructed value.
+                        if segments.len() == 2 && self.sigs.enums.contains(&segments[0].name) {
+                            arg_taints.iter().fold(0, |a, t| a | t)
+                        } else if segments.len() == 2 {
+                            match self
+                                .sigs
+                                .method_entry(&segments[0].name, &segments[1].name)
+                            {
+                                Some(entry) => match entry.computed_ret_flow {
+                                    Some(bits) => arg_taints
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| *i < 64 && bits & (1u64 << *i) != 0)
+                                        .fold(0, |a, (_, t)| a | t),
+                                    None if entry.is_declaration => 0,
+                                    None if entry.ret_view => {
+                                        arg_taints.iter().fold(0, |a, t| a | t)
+                                    }
+                                    None => 0,
+                                },
+                                None => 0,
+                            }
+                        } else {
+                            0
+                        }
+                    }
                     _ => {
                         self.expr_taint(callee);
                         0
@@ -3538,17 +3687,90 @@ fn scan_overlapping_places(
         //
         // An INDEX is different and still walked: `arr[i]` reads `i` as a
         // place in its own right, independently of `arr`.
-        match &expr.kind {
-            ExprKind::Field { .. } => return,
-            ExprKind::Index { index, .. } => {
-                scan_overlapping_places(index, primary, found);
-                return;
+        // Even when the place itself is disjoint from `primary`, any index
+        // sub-expressions along the chain (`arr[buf.len()].field`) are
+        // independent reads and must still be scanned.
+        fn scan_place_index_exprs(
+            e: &Expr,
+            primary: &Place,
+            found: &mut Option<(PlaceOverlap, crate::lexer::Span)>,
+        ) {
+            match &e.kind {
+                ExprKind::Field { receiver, .. } => {
+                    scan_place_index_exprs(receiver, primary, found);
+                }
+                ExprKind::Index { receiver, index } => {
+                    scan_place_index_exprs(receiver, primary, found);
+                    scan_overlapping_places(index, primary, found);
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if matches!(
+            &expr.kind,
+            ExprKind::Field { .. } | ExprKind::Index { .. }
+        ) {
+            scan_place_index_exprs(expr, primary, found);
+            return;
         }
     }
     // Recurse into children. We only care about places — operators,
-    // calls, struct lits, etc. are walked for their sub-expressions.
+    // calls, struct lits, blocks, control flow, etc. are walked for their
+    // sub-expressions.
+    fn scan_block(
+        b: &Block,
+        primary: &Place,
+        found: &mut Option<(PlaceOverlap, crate::lexer::Span)>,
+    ) {
+        for s in &b.stmts {
+            if found.is_some() {
+                return;
+            }
+            match &s.kind {
+                StmtKind::Let { init: Some(e), .. }
+                | StmtKind::LetDestructure { init: e, .. }
+                | StmtKind::Return(Some(e))
+                | StmtKind::Expr(e)
+                | StmtKind::Defer(e)
+                | StmtKind::Assert(e) => scan_overlapping_places(e, primary, found),
+                StmtKind::While { cond, body, .. } => {
+                    scan_overlapping_places(cond, primary, found);
+                    scan_block(body, primary, found);
+                }
+                StmtKind::For(fl, _) => match fl {
+                    ForLoop::Range { iter, body, .. } => {
+                        scan_overlapping_places(iter, primary, found);
+                        scan_block(body, primary, found);
+                    }
+                    ForLoop::CStyle {
+                        init,
+                        cond,
+                        update,
+                        body,
+                    } => {
+                        if let Some(i) = init {
+                            if let StmtKind::Let { init: Some(e), .. } | StmtKind::Expr(e) = &i.kind
+                            {
+                                scan_overlapping_places(e, primary, found);
+                            }
+                        }
+                        if let Some(c) = cond {
+                            scan_overlapping_places(c, primary, found);
+                        }
+                        for u in update {
+                            scan_overlapping_places(u, primary, found);
+                        }
+                        scan_block(body, primary, found);
+                    }
+                },
+                StmtKind::Loop(body, _) => scan_block(body, primary, found),
+                _ => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            scan_overlapping_places(t, primary, found);
+        }
+    }
     match &expr.kind {
         ExprKind::Call { callee, args, .. } => {
             scan_overlapping_places(callee, primary, found);
@@ -3560,8 +3782,12 @@ fn scan_overlapping_places(
             scan_overlapping_places(lhs, primary, found);
             scan_overlapping_places(rhs, primary, found);
         }
-        ExprKind::Unary { operand, .. } => scan_overlapping_places(operand, primary, found),
-        ExprKind::Cast { expr: inner, .. } => scan_overlapping_places(inner, primary, found),
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Await(operand)
+        | ExprKind::Yield(operand) => scan_overlapping_places(operand, primary, found),
+        ExprKind::Cast { expr: inner, .. } | ExprKind::CastChecked { expr: inner, .. } => {
+            scan_overlapping_places(inner, primary, found)
+        }
         ExprKind::Field { receiver, .. } => scan_overlapping_places(receiver, primary, found),
         ExprKind::Index { receiver, index } => {
             scan_overlapping_places(receiver, primary, found);
@@ -3574,17 +3800,42 @@ fn scan_overlapping_places(
                 scan_overlapping_places(&f.value, primary, found);
             }
         }
-        ExprKind::ArrayLit { elements } | ExprKind::GenericEnumCall { args: elements, .. } => {
+        ExprKind::ArrayLit { elements }
+        | ExprKind::TupleLit { elements }
+        | ExprKind::GenericEnumCall { args: elements, .. }
+        | ExprKind::Intrinsic { args: elements, .. } => {
             for el in elements {
                 scan_overlapping_places(el, primary, found);
             }
         }
-        ExprKind::If { cond, .. } => {
+        ExprKind::ArrayFill { fill, .. } => scan_overlapping_places(fill, primary, found),
+        ExprKind::InterpStr { parts } => {
+            for p in parts {
+                if let crate::ast::InterpStrPart::Expr(e) = p {
+                    scan_overlapping_places(e, primary, found);
+                }
+            }
+        }
+        ExprKind::Asm { operands, .. } => {
+            for op in operands {
+                scan_overlapping_places(&op.value, primary, found);
+            }
+        }
+        ExprKind::Assign { target, value, .. } => {
+            scan_overlapping_places(target, primary, found);
+            scan_overlapping_places(value, primary, found);
+        }
+        ExprKind::Block(b) => scan_block(b, primary, found),
+        ExprKind::If {
+            cond,
+            then,
+            else_branch,
+        } => {
             scan_overlapping_places(cond, primary, found);
-            // Block bodies are walked through ordinary apply_block;
-            // arg-position if-exprs are admitted by the grammar but
-            // their body bindings live in the arm scope, so we don't
-            // need to recurse into block contents from here.
+            scan_block(then, primary, found);
+            if let Some(eb) = else_branch {
+                scan_overlapping_places(eb, primary, found);
+            }
         }
         ExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
@@ -3594,8 +3845,11 @@ fn scan_overlapping_places(
                 scan_overlapping_places(e, primary, found);
             }
         }
-        ExprKind::Match { scrutinee, .. } => {
+        ExprKind::Match { scrutinee, arms } => {
             scan_overlapping_places(scrutinee, primary, found);
+            for a in arms {
+                scan_overlapping_places(&a.body, primary, found);
+            }
         }
         _ => {}
     }
@@ -3835,31 +4089,41 @@ fn keeps_tie_for_receiver_ty(
             }
             TypeKind::Generic { name, args } => {
                 let entry = sigs.methods.get(&format!("{name}.{method}"))?;
-                let params = sigs.impl_generics.get(name)?;
+                let params = if !entry.impl_generic_params.is_empty() {
+                    &entry.impl_generic_params
+                } else {
+                    sigs.impl_generics.get(name)?
+                };
                 let map: HashMap<String, Type> = params
                     .iter()
                     .cloned()
                     .zip(args.iter().cloned())
                     .collect();
-                // Declared keeps ties every view-typed position; computed
-                // bits tie their own positions. Both are gated by the
-                // SUBSTITUTED type — GenHolder[str].set ties, GenHolder[i32]
-                // does not, with or without the attribute.
+                // Declared keeps ties every view-typed or borrowed non-Copy
+                // position; computed bits tie their own positions. Both are
+                // gated by the SUBSTITUTED type — GenHolder[str].set ties,
+                // GenHolder[i32].set does not, while `#[keeps(this)] fn set(ref this, t: Text)`
+                // ties the borrowed `Text` owner.
                 let subst: Vec<Type> =
                     entry.param_tys.iter().map(|t| subst_type(t, &map)).collect();
                 let keeps: Vec<bool> = subst
                     .iter()
                     .enumerate()
                     .map(|(i, t)| {
+                        let flag = entry.keeps_this
+                            || entry.computed_keeps.get(i).copied().unwrap_or(false);
+                        if !flag {
+                            return false;
+                        }
                         // A `ref` parameter is a borrow whatever it is a
                         // borrow OF, so the view gate does not apply to it
                         // (see `effective_keeps`).
-                        if entry.keeps_this && entry.param_muts.get(i).copied().unwrap_or(false) {
+                        if entry.param_muts.get(i).copied().unwrap_or(false) {
                             return true;
                         }
-                        (entry.keeps_this
-                            || entry.computed_keeps.get(i).copied().unwrap_or(false))
-                            && oracle.type_contains_view(t)
+                        let is_take = entry.param_moves.get(i).copied().unwrap_or(false);
+                        oracle.type_contains_view(t)
+                            || (!is_take && oracle.definitely_non_copy(t))
                     })
                     .collect();
                 let view_slot = subst.iter().map(ViewRules::is_view_ty).collect();
@@ -3978,10 +4242,15 @@ impl<'p> Analyzer<'p> {
         };
         if n_after == 0 {
             self.live_borrows.remove(place);
-            if state.contains_key(place) {
+            // Never reset `MaybePartial` or `Moved` back to `Owned` when a
+            // conditional borrow ends: the other branch may have moved `place`.
+            if matches!(
+                state.get(place),
+                Some(PlaceState::BorrowedShared(_) | PlaceState::BorrowedExclusive(_))
+            ) {
                 state.insert(place.clone(), PlaceState::Owned);
             }
-        } else if state.contains_key(place) {
+        } else if matches!(state.get(place), Some(PlaceState::BorrowedShared(_))) {
             state.insert(place.clone(), PlaceState::BorrowedShared(n_after));
         }
     }
@@ -4007,6 +4276,22 @@ impl<'p> Analyzer<'p> {
     ///   * **5BC.4 / Rule E3**: shared multi-param → one entry per param.
     ///   * **6BC.2 / Rule E1-mut**: exclusive single-`ref`-param → one entry.
     ///   * **6BC.2 / Rule E2-mut**: exclusive `ref this` method → receiver place.
+    /// Expand a borrowed place through any view/borrower binding so transitive
+    /// borrows (`let v = t.view(); let s = v.narrow();` or `let w = v;`) pin
+    /// the original owner (`t`) rather than the short-lived intermediate (`v`).
+    fn expand_borrow_place(
+        &self,
+        place: Place,
+        flavor: BorrowFlavor,
+    ) -> Vec<(Place, BorrowFlavor)> {
+        if let Some(roots) = self.binding_borrows_from.get(&place.root) {
+            if !roots.is_empty() {
+                return roots.iter().map(|r| (r.clone(), flavor)).collect();
+            }
+        }
+        vec![(place, flavor)]
+    }
+
     fn classify_borrow_source(&self, e: &Expr) -> Vec<(Place, BorrowFlavor)> {
         match &e.kind {
             ExprKind::Call {
@@ -4015,6 +4300,28 @@ impl<'p> Analyzer<'p> {
                 type_args,
                 ..
             } => self.classify_call_borrow(callee, args, type_args),
+            // View-alias propagation: copying/projecting a view binding
+            // (`let v2 = v1;`, `v2 = v1;`, `let s = slot.s;`) inherits the
+            // original owner's borrows so NLL releasing `v1` cannot unpin `t`.
+            ExprKind::Ident(n) => self
+                .binding_borrows_from
+                .get(n)
+                .map(|rs| rs.iter().map(|p| (p.clone(), BorrowFlavor::Shared)).collect())
+                .unwrap_or_default(),
+            ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                if let Some(p) = place_from_expr(e) {
+                    if let Some(rs) = self.binding_borrows_from.get(&p.root) {
+                        if !rs.is_empty() {
+                            return rs
+                                .iter()
+                                .map(|r| (r.clone(), BorrowFlavor::Shared))
+                                .collect();
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            ExprKind::Await(inner) => self.classify_borrow_source(inner),
             // Rule E-VIEW aggregate arm (2026-07-07): a view produced inside
             // an aggregate literal escapes into the aggregate binding, so
             // `let w: Slot = Slot { s: t.view() };` must record `w` as a
@@ -4105,7 +4412,7 @@ impl<'p> Analyzer<'p> {
                     let mut out: Vec<(Place, BorrowFlavor)> = Vec::new();
                     for i in fn_value_ret_positions(&fn_ty, self.oracle, &may_be_view) {
                         match place_from_arg(args, i) {
-                            Some(p) => out.push((p, BorrowFlavor::Shared)),
+                            Some(p) => out.extend(self.expand_borrow_place(p, BorrowFlavor::Shared)),
                             None => {
                                 if let Some(a) = args.get(i) {
                                     out.extend(self.classify_borrow_source(a));
@@ -4128,15 +4435,17 @@ impl<'p> Analyzer<'p> {
                 let Some(rb) = entry.return_borrow.as_ref() else {
                     // A generic fn's tie depends on its instantiation.
                     let may_be_view = |i: usize| {
+                        let is_take = entry.param_moves.get(i).copied().unwrap_or(false);
                         args.get(i).is_some_and(|a| {
                             !self.classify_borrow_source(a).is_empty()
                                 || place_from_expr(a).is_some_and(|p| {
                                     self.binding_borrows_from
                                         .get(&p.root)
                                         .is_some_and(|o| !o.is_empty())
-                                        || self
-                                            .binding_type(&p.root)
-                                            .is_some_and(|t| self.oracle.type_contains_view(t))
+                                        || self.binding_type(&p.root).is_some_and(|t| {
+                                            self.oracle.type_contains_view(t)
+                                                || (!is_take && self.oracle.definitely_non_copy(t))
+                                        })
                                 })
                         })
                     };
@@ -4181,17 +4490,21 @@ impl<'p> Analyzer<'p> {
                 receiver,
                 name: method_name,
             } => {
-                // Any place expression works as a receiver (`t.view()`,
-                // `holder.field.view()`); the borrow lands on the receiver
-                // place, so moving any prefix of it conflicts via the
-                // partial-place overlap rules. Non-place receivers (chained
-                // calls) stay untracked — typing them needs return-type info
-                // this table doesn't carry.
-                let Some(place) = place_from_expr(receiver) else {
-                    return Vec::new();
-                };
-                let Some(type_name) = self.place_type_name(receiver) else {
-                    return Vec::new();
+                // Place receivers (`t.view()`, `holder.field.view()`,
+                // `arr[0].view()`) borrow the receiver place (transitively
+                // expanded through `binding_borrows_from`). Non-place chained
+                // receivers (`t.view().narrow()`) inherit the inner receiver's
+                // borrow sources.
+                let recv_place = place_from_expr(receiver);
+                let type_name = self
+                    .place_type_name(receiver)
+                    .or_else(|| self.infer_expr_type(receiver).and_then(|t| Self::type_name_of(&t.kind)));
+                let Some(type_name) = type_name else {
+                    return if recv_place.is_none() {
+                        self.classify_borrow_source(receiver)
+                    } else {
+                        Vec::new()
+                    };
                 };
                 let Some(entry) = self.sigs.method_entry(&type_name, &method_name.name) else {
                     if !is_unresolved_receiver(self.sigs, &type_name) {
@@ -4216,10 +4529,13 @@ impl<'p> Analyzer<'p> {
                     else {
                         return Vec::new();
                     };
-                    let mut out: Vec<(Place, BorrowFlavor)> = vec![(place, BorrowFlavor::Shared)];
+                    let mut out: Vec<(Place, BorrowFlavor)> = match recv_place {
+                        Some(p) => self.expand_borrow_place(p, BorrowFlavor::Shared),
+                        None => self.classify_borrow_source(receiver),
+                    };
                     for i in positions {
                         match place_from_arg(args, i) {
-                            Some(p) => out.push((p, BorrowFlavor::Shared)),
+                            Some(p) => out.extend(self.expand_borrow_place(p, BorrowFlavor::Shared)),
                             None => {
                                 if let Some(a) = args.get(i) {
                                     out.extend(self.classify_borrow_source(a));
@@ -4234,11 +4550,14 @@ impl<'p> Analyzer<'p> {
                 for src in async_frame_sources(entry, Some(receiver), args) {
                     out.extend(self.classify_borrow_source(src));
                     if let Some(p) = place_from_expr(src) {
-                        out.push((p, BorrowFlavor::Shared));
+                        out.extend(self.expand_borrow_place(p, BorrowFlavor::Shared));
                     }
                 }
                 if entry.return_borrow.as_ref() == Some(&ReturnBorrowSource::SelfReceiver) {
-                    out.push((place, flavor));
+                    match recv_place {
+                        Some(p) => out.extend(self.expand_borrow_place(p, flavor)),
+                        None => out.extend(self.classify_borrow_source(receiver)),
+                    }
                 }
                 let may_be_view = |i: usize| {
                     args.get(i).is_some_and(|a| {
@@ -4255,7 +4574,7 @@ impl<'p> Analyzer<'p> {
                 };
                 for i in method_ret_param_positions(entry, self.oracle, args.len(), &may_be_view) {
                     match place_from_arg(args, i) {
-                        Some(p) => out.push((p, BorrowFlavor::Shared)),
+                        Some(p) => out.extend(self.expand_borrow_place(p, BorrowFlavor::Shared)),
                         None => {
                             if let Some(a) = args.get(i) {
                                 out.extend(self.classify_borrow_source(a));
@@ -4265,16 +4584,46 @@ impl<'p> Analyzer<'p> {
                 }
                 out
             }
-            // `Enum::Variant(payload)` — payload views escape into the value.
+            // `Enum::Variant(payload)` and struct associated functions
+            // (`Holder::from(t.view())`) — propagate payload / returned arg borrows.
             ExprKind::Path { segments } => {
-                let is_enum_ctor =
-                    segments.len() == 2 && self.sigs.enums.contains(&segments[0].name);
-                if !is_enum_ctor {
-                    return Vec::new();
+                if segments.len() == 2 && self.sigs.enums.contains(&segments[0].name) {
+                    return args
+                        .iter()
+                        .flat_map(|a| self.classify_borrow_source(a))
+                        .collect();
                 }
-                args.iter()
-                    .flat_map(|a| self.classify_borrow_source(a))
-                    .collect()
+                if segments.len() == 2 {
+                    if let Some(entry) = self.sigs.method_entry(&segments[0].name, &segments[1].name) {
+                        let may_be_view = |i: usize| {
+                            args.get(i).is_some_and(|a| {
+                                !self.classify_borrow_source(a).is_empty()
+                                    || place_from_expr(a).is_some_and(|p| {
+                                        self.binding_borrows_from
+                                            .get(&p.root)
+                                            .is_some_and(|o| !o.is_empty())
+                                            || self.binding_type(&p.root).is_some_and(|t| {
+                                                self.oracle.type_contains_view(t)
+                                                    || self.oracle.definitely_non_copy(t)
+                                            })
+                                    })
+                            })
+                        };
+                        let mut out = Vec::new();
+                        for i in method_ret_param_positions(entry, self.oracle, args.len(), &may_be_view) {
+                            match place_from_arg(args, i) {
+                                Some(p) => out.extend(self.expand_borrow_place(p, BorrowFlavor::Shared)),
+                                None => {
+                                    if let Some(a) = args.get(i) {
+                                        out.extend(self.classify_borrow_source(a));
+                                    }
+                                }
+                            }
+                        }
+                        return out;
+                    }
+                }
+                Vec::new()
             }
             _ => Vec::new(),
         }
@@ -4286,15 +4635,8 @@ impl<'p> Analyzer<'p> {
     /// anything it cannot follow — unannotated bindings, generic
     /// instantiations, index projections.
     fn place_type_name(&self, e: &Expr) -> Option<String> {
-        match &e.kind {
-            ExprKind::Ident(name) => Self::type_name_of(&self.binding_type(name)?.kind),
-            ExprKind::Field { receiver, name } => {
-                let recv_ty = self.place_type_name(receiver)?;
-                let fty = self.sigs.struct_fields.get(&recv_ty)?.get(&name.name)?;
-                Self::type_name_of(&fty.kind)
-            }
-            _ => None,
-        }
+        let ty = self.infer_expr_type(e)?;
+        Self::type_name_of(&ty.kind)
     }
 
     /// Is `e` a METHOD reference — `recv.method` where `method` names no field
@@ -4404,7 +4746,18 @@ fn infer_expr_type_with(
     match &e.kind {
         ExprKind::Ident(n) => lookup(n),
         ExprKind::StrLit(_) => Some(path("str")),
+        ExprKind::InterpStr { .. } => sigs.lang_string.as_ref().map(|ls| path(ls)),
         ExprKind::Cast { ty, .. } => Some(ty.clone()),
+        ExprKind::TupleLit { elements } => {
+            let tys: Option<Vec<Type>> = elements
+                .iter()
+                .map(|el| infer_expr_type_with(el, sigs, lookup))
+                .collect();
+            tys.map(|ts| Type {
+                kind: TypeKind::Tuple(ts),
+                span: e.span,
+            })
+        }
         ExprKind::StructLit { name, .. } => Some(path(&name.name)),
         ExprKind::GenericStructLit {
             name, type_args, ..
@@ -4426,17 +4779,40 @@ fn infer_expr_type_with(
             },
             span: e.span,
         }),
-        ExprKind::Call { callee, .. } => match &callee.kind {
-            ExprKind::Ident(f) => sigs.fns.get(f).and_then(|e2| e2.ret_ty.clone()),
-            // `Type::assoc(...)`. `BorrowCk::infer_ty` already answers this
-            // for a TOP-LEVEL call; the recursive walk needs it too, or a
-            // chain rooted in a constructor (`Buf::new().view()…`) goes
-            // untyped from the second link on and every receiver-keyed rule
-            // silently declines to fire.
+        ExprKind::Call {
+            callee, type_args, ..
+        } => match &callee.kind {
+            ExprKind::Ident(f) => {
+                if let Some(e2) = sigs.fns.get(f) {
+                    let ret = e2.ret_ty.clone()?;
+                    if !type_args.is_empty() && type_args.len() == e2.generic_names.len() {
+                        let map: HashMap<String, Type> = e2
+                            .generic_names
+                            .iter()
+                            .cloned()
+                            .zip(type_args.iter().cloned())
+                            .collect();
+                        return Some(subst_type(&ret, &map));
+                    }
+                    return Some(ret);
+                }
+                if let Some(Type {
+                    kind: TypeKind::FnPtr { return_type, .. },
+                    ..
+                }) = lookup(f)
+                {
+                    return return_type.map(|r| *r);
+                }
+                None
+            }
+            // `Type::assoc(...)` or non-generic `Enum::Variant(...)`.
             ExprKind::Path { segments } => {
                 let [ty, assoc] = segments.as_slice() else {
                     return None;
                 };
+                if sigs.enums.contains(&ty.name) {
+                    return Some(path(&ty.name));
+                }
                 sigs.methods
                     .get(&format!("{}.{}", ty.name, assoc.name))
                     .and_then(|e2| e2.ret_ty.clone())
@@ -4452,7 +4828,11 @@ fn infer_expr_type_with(
                         .and_then(|e2| e2.ret_ty.clone()),
                     TypeKind::Generic { name, args } => {
                         let entry = sigs.methods.get(&format!("{name}.{}", method.name))?;
-                        let params = sigs.impl_generics.get(name)?;
+                        let params = if !entry.impl_generic_params.is_empty() {
+                            &entry.impl_generic_params
+                        } else {
+                            sigs.impl_generics.get(name)?
+                        };
                         let map: HashMap<String, Type> =
                             params.iter().cloned().zip(args.iter().cloned()).collect();
                         entry.ret_ty.as_ref().map(|t| subst_type(t, &map))
@@ -4464,24 +4844,68 @@ fn infer_expr_type_with(
         },
         ExprKind::Field { receiver, name } => {
             let recv_ty = infer_expr_type_with(receiver, sigs, lookup)?;
-            let TypeKind::Path(t) = &recv_ty.kind else {
-                return None;
-            };
-            sigs.struct_fields
-                .get(t)
-                .and_then(|fs| fs.get(&name.name).cloned())
+            match &recv_ty.kind {
+                TypeKind::Path(t) => sigs
+                    .struct_fields
+                    .get(base_type_name(t))
+                    .and_then(|fs| fs.get(&name.name).cloned()),
+                TypeKind::Generic { name: gname, args } => {
+                    let fty = sigs
+                        .struct_fields
+                        .get(base_type_name(gname))
+                        .and_then(|fs| fs.get(&name.name))?;
+                    if let Some(params) = sigs.impl_generics.get(base_type_name(gname)) {
+                        let map: HashMap<String, Type> =
+                            params.iter().cloned().zip(args.iter().cloned()).collect();
+                        return Some(subst_type(fty, &map));
+                    }
+                    Some(fty.clone())
+                }
+                TypeKind::Tuple(elems) => name
+                    .name
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| elems.get(i).cloned()),
+                _ => None,
+            }
+        }
+        ExprKind::Index { receiver, .. } => {
+            let recv_ty = infer_expr_type_with(receiver, sigs, lookup)?;
+            match &recv_ty.kind {
+                TypeKind::Array { elem, .. }
+                | TypeKind::Slice(elem)
+                | TypeKind::RawPtr(elem) => Some((**elem).clone()),
+                _ => None,
+            }
         }
         ExprKind::Block(b) => b
             .tail
             .as_ref()
             .and_then(|t| infer_expr_type_with(t, sigs, lookup)),
-        ExprKind::If { then, .. } => then
+        ExprKind::If {
+            then, else_branch, ..
+        } => then
             .tail
             .as_ref()
-            .and_then(|t| infer_expr_type_with(t, sigs, lookup)),
-        ExprKind::Match { arms, .. } => arms
-            .first()
-            .and_then(|a| infer_expr_type_with(&a.body, sigs, lookup)),
+            .and_then(|t| infer_expr_type_with(t, sigs, lookup))
+            .or_else(|| {
+                else_branch
+                    .as_deref()
+                    .and_then(|eb| infer_expr_type_with(eb, sigs, lookup))
+            }),
+        ExprKind::Match { scrutinee, arms } => {
+            let scrut_ty = infer_expr_type_with(scrutinee, sigs, lookup);
+            arms.iter().find_map(|a| {
+                let mut pat_tys = HashMap::new();
+                collect_pattern_payload_types(&a.pattern, scrut_ty.as_ref(), sigs, &mut pat_tys);
+                if pat_tys.is_empty() {
+                    infer_expr_type_with(&a.body, sigs, lookup)
+                } else {
+                    let arm_lookup = |n: &str| pat_tys.get(n).cloned().or_else(|| lookup(n));
+                    infer_expr_type_with(&a.body, sigs, &arm_lookup)
+                }
+            })
+        }
         _ => None,
     }
 }
@@ -4500,21 +4924,12 @@ fn infer_expr_type_with(
 /// What the view rules need to know about one binding in scope.
 #[derive(Debug, Clone)]
 struct ViewLocal {
-    /// Declared or structurally inferred type; `None` when nothing
-    /// declared reaches it (every type-gated rule then skips the binding).
     ty: Option<Type>,
-    /// True iff this binding OWNS the storage it names — a `let`/`var`
-    /// local, a `take` parameter, or a `take this` receiver. False for a
-    /// bare or `ref` parameter and a `this` / `ref this` receiver, which
-    /// name storage the caller owns and outlives the frame with. This is
-    /// the gate the whole family turns on: only an owner's storage dies at
-    /// return.
     owns_value: bool,
-    /// For a view-shaped binding, the owners its bytes come from
-    /// (`let s = t.view();` records `t`). Empty means literal / static /
-    /// untraceable provenance. Consulted so an ALIAS of a view is judged
-    /// against the real owner, not against itself.
     borrow_roots: BTreeSet<String>,
+    /// True when this binding holds a borrowing coroutine frame (`Future[T]` /
+    /// `Iterator[T]`) produced by an `async`/`gen` call.
+    is_coro_frame: bool,
 }
 
 /// The enclosing definition, in the terms the E0515 question asks about:
@@ -4541,8 +4956,16 @@ struct ViewRules<'a> {
     /// value it holds carries. Flat, not scoped: a capture that reached a
     /// binding stays reachable through it for the rest of the body.
     capture_taint: BTreeMap<String, Vec<String>>,
+    /// Additional capture taint from direct bound-method-ref call args
+    /// (`let b = button().on_click(c.on_click)`), enforced on frame-escape
+    /// sinks (`return` and `static`/`ref` stores) without rejecting local
+    /// helper calls like `fire_click(#addr_of(n))`.
+    capture_escape_taint: BTreeMap<String, Vec<String>>,
     /// Lexical scope stack; scope 0 holds the receiver and parameters.
     scopes: Vec<HashMap<String, ViewLocal>>,
+    /// Deferred expressions per active block scope, walked LIFO at scope exit
+    /// and on `return` so stores/escapes see post-reassignment `borrow_roots`.
+    scope_defers: Vec<Vec<Expr>>,
     /// Parameter (and receiver) names, for phrasing owner descriptions and
     /// for recognizing a store whose source is a caller-owned view.
     param_names: HashSet<String>,
@@ -4591,6 +5014,7 @@ impl<'a> ViewRules<'a> {
                     ty: receiver_ty,
                     owns_value: r == Receiver::Take,
                     borrow_roots: BTreeSet::new(),
+                    is_coro_frame: false,
                 },
             );
         }
@@ -4607,6 +5031,7 @@ impl<'a> ViewRules<'a> {
                     ty: Some(p.ty.clone()),
                     owns_value: p.is_take,
                     borrow_roots: BTreeSet::new(),
+                    is_coro_frame: false,
                 },
             );
         }
@@ -4616,7 +5041,9 @@ impl<'a> ViewRules<'a> {
             statics,
             capturing,
             capture_taint: BTreeMap::new(),
+            capture_escape_taint: BTreeMap::new(),
             scopes: vec![base],
+            scope_defers: vec![Vec::new()],
             param_names,
             param_index,
             ref_targets,
@@ -4830,6 +5257,17 @@ impl<'a> ViewRules<'a> {
                         roots.extend(self.view_source_roots(src));
                     }
                     if self.method_entry_of(receiver, &name.name).is_none() {
+                        // Struct-of-callbacks fn-pointer field call (`ops.cb(t.view())`).
+                        if let Some(fn_ty) = self.infer_ty(callee) {
+                            if matches!(fn_ty.kind, TypeKind::FnPtr { .. }) {
+                                let every = |_: usize| true;
+                                for i in fn_value_ret_positions(&fn_ty, self.oracle, &every) {
+                                    if let Some(a) = args.get(i) {
+                                        roots.extend(self.view_source_roots(a));
+                                    }
+                                }
+                            }
+                        }
                         let unresolved = self.infer_ty(receiver).is_some_and(|t| match &t.kind {
                             TypeKind::Path(n) => is_unresolved_receiver(self.sigs, n),
                             _ => false,
@@ -4911,6 +5349,27 @@ impl<'a> ViewRules<'a> {
                         _ => {}
                     }
                 }
+                ExprKind::Path { segments } => {
+                    // Non-generic enum constructor (`MaybeStr::Some(t.view())`)
+                    // or struct associated fn (`Holder::from(t.view())`).
+                    if segments.len() == 2 && self.sigs.enums.contains(&segments[0].name) {
+                        for a in args {
+                            roots.extend(self.view_source_roots(a));
+                        }
+                    } else if segments.len() == 2 {
+                        if let Some(entry) =
+                            self.sigs.method_entry(&segments[0].name, &segments[1].name)
+                        {
+                            let every = |_: usize| true;
+                            for i in method_ret_param_positions(entry, self.oracle, args.len(), &every)
+                            {
+                                if let Some(a) = args.get(i) {
+                                    roots.extend(self.view_source_roots(a));
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             },
             ExprKind::If {
@@ -4982,10 +5441,20 @@ impl<'a> ViewRules<'a> {
     /// stack-use-after-return (probe p5).
     fn async_frame_roots(&self, e: &Expr) -> BTreeSet<String> {
         let mut roots = BTreeSet::new();
-        if let ExprKind::Call { callee, args, .. } = &Self::trivial_tail(e).kind {
-            for src in self.async_frame_sources_of(callee, args) {
-                roots.extend(self.view_source_roots(src));
+        match &Self::trivial_tail(e).kind {
+            ExprKind::Call { callee, args, .. } => {
+                for src in self.async_frame_sources_of(callee, args) {
+                    roots.extend(self.view_source_roots(src));
+                }
             }
+            ExprKind::Ident(n) => {
+                if let Some(l) = self.lookup(n) {
+                    if l.is_coro_frame {
+                        roots.extend(l.borrow_roots.iter().cloned());
+                    }
+                }
+            }
+            _ => {}
         }
         roots
     }
@@ -4996,18 +5465,12 @@ impl<'a> ViewRules<'a> {
         self.lookup(root).is_some_and(|l| l.owns_value)
     }
 
-    /// True iff this expression's value is a coroutine FRAME that holds a
-    /// borrow — the gate the type cannot provide.
-    ///
-    /// `Future[T]` is a struct with a raw-pointer field, so `carries_view`
-    /// says no and every type-driven rule skips it. What makes one future a
-    /// borrow and another not is the CALLEE, so the question has to be asked
-    /// of the call.
     fn is_borrowing_async_frame(&self, e: &Expr) -> bool {
         match &Self::trivial_tail(e).kind {
             ExprKind::Call { callee, args, .. } => {
                 !self.async_frame_sources_of(callee, args).is_empty()
             }
+            ExprKind::Ident(n) => self.lookup(n).is_some_and(|l| l.is_coro_frame),
             _ => false,
         }
     }
@@ -5107,7 +5570,7 @@ impl<'a> ViewRules<'a> {
         let moved_out = if ret_is_view {
             BTreeSet::new()
         } else {
-            Self::moved_out_roots(e)
+            self.moved_out_roots(e)
         };
         let frame_roots = self.async_frame_roots(e);
         for root in self.borrow_roots_of(e) {
@@ -5163,15 +5626,29 @@ impl<'a> ViewRules<'a> {
     /// A `Copy` leaf needs no special case: `root_dies_at_return` already
     /// requires a non-Copy owner, so copying a `str` into the returned
     /// aggregate never reached this question.
-    fn moved_out_roots(e: &Expr) -> BTreeSet<String> {
+    fn moved_out_roots(&self, e: &Expr) -> BTreeSet<String> {
         let mut roots = BTreeSet::new();
         match &e.kind {
             ExprKind::Ident(n) => {
                 roots.insert(n.clone());
             }
-            ExprKind::StructLit { fields, .. }
-            | ExprKind::InferredStructLit { fields }
-            | ExprKind::GenericStructLit { fields, .. } => {
+            ExprKind::StructLit { name, fields }
+            | ExprKind::GenericStructLit { name, fields, .. } => {
+                for f in fields {
+                    if let ExprKind::Ident(n) = &f.value.kind {
+                        // Do not count a `Text -> str` coercion into a view
+                        // field as a move — the owner stays behind and drops!
+                        let field_is_view = self
+                            .field_ty(&name.name, &f.name.name)
+                            .as_ref()
+                            .is_some_and(Self::is_view_ty);
+                        if !field_is_view {
+                            roots.insert(n.clone());
+                        }
+                    }
+                }
+            }
+            ExprKind::InferredStructLit { fields } => {
                 for f in fields {
                     if let ExprKind::Ident(n) = &f.value.kind {
                         roots.insert(n.clone());
@@ -5187,24 +5664,57 @@ impl<'a> ViewRules<'a> {
                     }
                 }
             }
+            ExprKind::Call { callee, args, .. } => {
+                // Non-generic enum constructor (`CowStr::Owned(s)`): moving an
+                // owned binding into a non-view variant payload transfers
+                // ownership to the caller, whereas a view payload (`View(t)`)
+                // is a coercion and leaves the owner behind.
+                if let ExprKind::Path { segments } = &callee.kind {
+                    if segments.len() == 2 && self.sigs.enums.contains(&segments[0].name) {
+                        let payload_tys = self
+                            .sigs
+                            .enum_payloads
+                            .get(&segments[0].name)
+                            .and_then(|vs| vs.get(&segments[1].name));
+                        for (i, a) in args.iter().enumerate() {
+                            if let ExprKind::Ident(n) = &a.kind {
+                                let is_view_payload = payload_tys
+                                    .and_then(|ts| ts.get(i))
+                                    .is_some_and(Self::is_view_ty);
+                                if !is_view_payload {
+                                    roots.insert(n.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             ExprKind::Block(b) => {
                 if let Some(t) = &b.tail {
-                    roots.extend(Self::moved_out_roots(t));
+                    roots.extend(self.moved_out_roots(t));
                 }
             }
             ExprKind::If {
                 then, else_branch, ..
             } => {
-                if let Some(t) = &then.tail {
-                    roots.extend(Self::moved_out_roots(t));
-                }
-                if let Some(eb) = else_branch {
-                    roots.extend(Self::moved_out_roots(eb));
+                // Only roots moved out on EVERY branch are guaranteed to
+                // transfer ownership; unioning across branches let a moving
+                // arm (`Own(t)`) hide a borrowing arm (`Ref(t.view())`).
+                if let (Some(t), Some(eb)) = (&then.tail, else_branch.as_deref()) {
+                    let a = self.moved_out_roots(t);
+                    let b = self.moved_out_roots(eb);
+                    for r in a.intersection(&b) {
+                        roots.insert(r.clone());
+                    }
                 }
             }
             ExprKind::Match { arms, .. } => {
-                for a in arms {
-                    roots.extend(Self::moved_out_roots(&a.body));
+                let mut iter = arms.iter().map(|a| self.moved_out_roots(&a.body));
+                if let Some(first) = iter.next() {
+                    let common = iter.fold(first, |acc, s| {
+                        acc.intersection(&s).cloned().collect()
+                    });
+                    roots.extend(common);
                 }
             }
             _ => {}
@@ -5251,6 +5761,7 @@ impl<'a> ViewRules<'a> {
         match expected.map(|t| &t.kind) {
             Some(TypeKind::Slice(inner)) => Some((**inner).clone()),
             Some(TypeKind::Array { elem, .. }) => Some((**elem).clone()),
+            Some(TypeKind::RawPtr(inner)) => Some((**inner).clone()),
             _ => None,
         }
     }
@@ -5368,14 +5879,24 @@ impl<'a> ViewRules<'a> {
             ExprKind::Index { receiver, .. } => {
                 Self::element_ty(self.place_ty(receiver).as_ref())
             }
-            ExprKind::Field { receiver, name } => {
-                let base = match self.place_ty(receiver)?.kind {
-                    TypeKind::Path(n) => n,
-                    TypeKind::Generic { name, .. } => name,
-                    _ => return None,
-                };
-                self.field_ty(&base, &name.name)
-            }
+            ExprKind::Field { receiver, name } => match self.place_ty(receiver)?.kind {
+                TypeKind::Path(n) => self.field_ty(&n, &name.name),
+                TypeKind::Generic { name: gname, args } => {
+                    let fty = self.field_ty(&gname, &name.name)?;
+                    if let Some(params) = self.sigs.impl_generics.get(&gname) {
+                        let map: HashMap<String, Type> =
+                            params.iter().cloned().zip(args.iter().cloned()).collect();
+                        return Some(subst_type(&fty, &map));
+                    }
+                    Some(fty)
+                }
+                TypeKind::Tuple(elems) => name
+                    .name
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| elems.get(i).cloned()),
+                _ => None,
+            },
             _ => self.infer_ty(e),
         }
     }
@@ -5438,8 +5959,12 @@ impl<'a> ViewRules<'a> {
                 self.place_ty(operand).map(|t| t.kind),
                 Some(TypeKind::RawPtr(_))
             ),
-            ExprKind::Field { receiver, .. } | ExprKind::Index { receiver, .. } => {
-                self.writes_through_raw_deref(receiver)
+            ExprKind::Field { receiver, .. } => self.writes_through_raw_deref(receiver),
+            ExprKind::Index { receiver, .. } => {
+                matches!(
+                    self.place_ty(receiver).map(|t| t.kind),
+                    Some(TypeKind::RawPtr(_))
+                ) || self.writes_through_raw_deref(receiver)
             }
             _ => false,
         }
@@ -5453,6 +5978,32 @@ impl<'a> ViewRules<'a> {
     /// to a call is sound (the temporary outlives the call) and never
     /// routes here.
     fn check_view_of_temp(&mut self, value: &Expr) {
+        match &value.kind {
+            ExprKind::If {
+                then, else_branch, ..
+            } => {
+                if let Some(t) = &then.tail {
+                    self.check_view_of_temp(t);
+                }
+                if let Some(eb) = else_branch {
+                    self.check_view_of_temp(eb);
+                }
+                return;
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms {
+                    self.check_view_of_temp(&a.body);
+                }
+                return;
+            }
+            ExprKind::Block(b) => {
+                if let Some(t) = &b.tail {
+                    self.check_view_of_temp(t);
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some((what, callee)) = self.temp_arg_of_returned_view(value) {
             let msg = if what == Self::TEMPLATE_LITERAL {
                 format!(
@@ -5596,6 +6147,9 @@ impl<'a> ViewRules<'a> {
                         self.flag_kept_temporary(arg, &method.name);
                     }
                     self.tie_keeper_to_argument(keeper.as_deref(), arg);
+                    if let Some(k) = keeper.as_deref() {
+                        self.check_keeper_store_escape(k, arg);
+                    }
                 }
             }
             // The free-fn half: a computed (src → `ref` dst) flow stores the
@@ -5621,6 +6175,9 @@ impl<'a> ViewRules<'a> {
                     // stores through `k`'s pointer, so `k` is the borrower.
                     let keeper = args.get(dst).and_then(|d| Self::place_root(d));
                     self.tie_keeper_to_argument(keeper.as_deref(), arg);
+                    if let Some(k) = keeper.as_deref() {
+                        self.check_keeper_store_escape(k, arg);
+                    }
                 }
             }
             _ => {}
@@ -5698,7 +6255,7 @@ impl<'a> ViewRules<'a> {
             // left is what the argument BORROWS — and `spawn_ui`'s callers
             // are checked in turn, because the fixpoint marked its parameter
             // detaching too.
-            let moved_out = Self::moved_out_roots(arg);
+            let moved_out = self.moved_out_roots(arg);
             for root in self.borrow_roots_of(arg) {
                 if moved_out.contains(&root) {
                     continue;
@@ -5963,7 +6520,31 @@ impl<'a> ViewRules<'a> {
             return None;
         };
         let (entry, shown) = match &callee.kind {
-            ExprKind::Ident(f) => (self.sigs.fns.get(f)?, display_name(f).to_string()),
+            ExprKind::Ident(f) => {
+                if let Some(e2) = self.sigs.fns.get(f) {
+                    (e2, display_name(f).to_string())
+                } else if let Some(fn_ty) = self.lookup(f).and_then(|l| l.ty.clone()) {
+                    if matches!(fn_ty.kind, TypeKind::FnPtr { .. }) {
+                        let every = |_: usize| true;
+                        for i in fn_value_ret_positions(&fn_ty, self.oracle, &every) {
+                            if let Some(arg) = args.get(i) {
+                                if let Some(what) = self.rvalue_owner_desc(arg) {
+                                    return Some((what, display_name(f).to_string()));
+                                }
+                                if let Some((owner, _)) = self.temp_view_origin(arg) {
+                                    return Some((owner, display_name(f).to_string()));
+                                }
+                                if let Some((owner, _)) = self.temp_arg_of_returned_view(arg) {
+                                    return Some((owner, display_name(f).to_string()));
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                } else {
+                    return None;
+                }
+            }
             ExprKind::Field { receiver, name } => {
                 let ty = self.infer_ty(receiver)?;
                 let base = match &ty.kind {
@@ -6097,14 +6678,25 @@ impl<'a> ViewRules<'a> {
         let Some(ty) = self.place_ty(target) else {
             return;
         };
-        if !(Self::is_view_ty(&ty) || self.carries_view(&ty)) {
+        if !(Self::is_view_ty(&ty)
+            || self.carries_view(&ty)
+            || self.is_borrowing_async_frame(value))
+        {
             return;
         }
         let Some(troot_raw) = Self::place_root(target) else {
             return;
         };
-        let troot = Self::canonical(&troot_raw).to_string();
-        let target_is_static = self.statics.contains_key(&troot);
+        self.check_keeper_store_escape(&troot_raw, value);
+    }
+
+    /// Check whether storing `value` into a `static` or `ref` target named
+    /// `troot_raw` leaks a local owner (E0513) or an untied view parameter
+    /// (E0515). Shared between direct `Assign` and `keeps` / `computed_ref_flows`
+    /// calls (`out.set(t.view())`, `this.set(t.view())`, `GLOBAL.set(t.view())`).
+    fn check_keeper_store_escape(&mut self, troot_raw: &str, value: &Expr) {
+        let troot = Self::canonical(troot_raw).to_string();
+        let target_is_static = self.lookup(&troot).is_none() && self.statics.contains_key(&troot);
         let target_is_ref = self.ref_targets.contains(&troot);
         if !(target_is_static || target_is_ref) {
             return;
@@ -6115,6 +6707,7 @@ impl<'a> ViewRules<'a> {
         } else {
             format!("`ref` target `{troot_raw}`")
         };
+        let frame_roots = self.async_frame_roots(value);
         for vroot in self.borrow_roots_of(value) {
             let key = Self::canonical(&vroot).to_string();
             let Some(local) = self.lookup(&key).cloned() else {
@@ -6123,7 +6716,8 @@ impl<'a> ViewRules<'a> {
             let Some(vty) = local.ty.clone() else {
                 continue;
             };
-            if local.owns_value && !self.oracle.is_copy(&vty) {
+            let from_frame = frame_roots.contains(&vroot);
+            if local.owns_value && (from_frame || !self.oracle.is_copy(&vty)) {
                 let owner = self.owner_desc(&vroot);
                 self.err(
                     "E0513",
@@ -6297,7 +6891,12 @@ impl<'a> ViewRules<'a> {
     /// an error, and an `i32` has nowhere to put an address. The sinks scan
     /// for them (`flow_only == false`), since there the value leaving the
     /// frame is the expression itself.
-    fn capture_sources_inner(&self, e: &Expr, flow_only: bool) -> Vec<String> {
+    fn capture_sources_inner(
+        &self,
+        e: &Expr,
+        flow_only: bool,
+        include_escape_taint: bool,
+    ) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for_each_expr(e, &mut |x: &Expr| {
             // A binding already known to hold captures contributes all of
@@ -6308,6 +6907,15 @@ impl<'a> ViewRules<'a> {
                     for sc in srcs {
                         if !out.contains(sc) {
                             out.push(sc.clone());
+                        }
+                    }
+                }
+                if include_escape_taint {
+                    if let Some(srcs) = self.capture_escape_taint.get(n) {
+                        for sc in srcs {
+                            if !out.contains(sc) {
+                                out.push(sc.clone());
+                            }
                         }
                     }
                 }
@@ -6356,11 +6964,46 @@ impl<'a> ViewRules<'a> {
     }
 
     fn capture_sources(&self, e: &Expr) -> Vec<String> {
-        self.capture_sources_inner(e, false)
+        self.capture_sources_inner(e, false, false)
+    }
+
+    fn capture_sources_escape(&self, e: &Expr) -> Vec<String> {
+        self.capture_sources_inner(e, false, true)
     }
 
     fn capture_sources_flow(&self, e: &Expr) -> Vec<String> {
-        self.capture_sources_inner(e, true)
+        self.capture_sources_inner(e, true, false)
+    }
+
+    /// Primitive scalar types cannot store a captured receiver address, so
+    /// direct bound-method-ref arguments like `var n: i32 = take_handler(c.clicked)`
+    /// do not taint `n`. Structs, enums, pointers, and opaque carriers CAN hold
+    /// a handler closure/callback, so `let b = button().on_click(c.on_click);`
+    /// must carry `&c`'s taint into `b`.
+    fn can_hold_capture_ty(t: &Type) -> bool {
+        match &t.kind {
+            TypeKind::Path(n) => !matches!(
+                n.as_str(),
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "f32"
+                    | "f64"
+                    | "bool"
+                    | "char"
+                    | "str"
+            ),
+            TypeKind::Tuple(elems) => elems.iter().any(Self::can_hold_capture_ty),
+            _ => true,
+        }
     }
 
     /// Propagate capture taint across one statement, before the statement
@@ -6371,11 +7014,21 @@ impl<'a> ViewRules<'a> {
         match &s.kind {
             // `var b = <expr carrying &c>` — `b` now holds it.
             StmtKind::Let {
-                name, init: Some(e), ..
+                name,
+                ty,
+                init: Some(e),
+                ..
             } => {
-                let srcs = self.capture_sources_flow(e);
-                if !srcs.is_empty() {
-                    self.taint(name.name.clone(), srcs);
+                let flow_srcs = self.capture_sources_flow(e);
+                if !flow_srcs.is_empty() {
+                    self.taint(name.name.clone(), flow_srcs);
+                }
+                let resolved = ty.clone().or_else(|| self.infer_ty(e));
+                if resolved.as_ref().is_none_or(Self::can_hold_capture_ty) {
+                    let esc_srcs = self.capture_sources_escape(e);
+                    if !esc_srcs.is_empty() {
+                        self.taint_escape(name.name.clone(), esc_srcs);
+                    }
                 }
             }
             StmtKind::Expr(e) => {
@@ -6389,15 +7042,25 @@ impl<'a> ViewRules<'a> {
                                 .iter()
                                 .flat_map(|a| self.capture_sources_flow(a))
                                 .collect();
-                            self.taint(dest, acc);
+                            self.taint(dest.clone(), acc);
+                            let esc_acc: Vec<String> = args
+                                .iter()
+                                .flat_map(|a| self.capture_sources_escape(a))
+                                .collect();
+                            self.taint_escape(dest, esc_acc);
                         }
                     }
                 }
                 // `b = <expr carrying &c>`
                 if let ExprKind::Assign { target, value, .. } = &e.kind {
-                    let srcs = self.capture_sources_flow(value);
+                    let flow_srcs = self.capture_sources_flow(value);
                     if let Some(dest) = Self::capture_place_root(target) {
-                        self.taint(dest, srcs);
+                        self.taint(dest.clone(), flow_srcs);
+                        let tty = self.place_ty(target);
+                        if tty.as_ref().is_none_or(Self::can_hold_capture_ty) {
+                            let esc_srcs = self.capture_sources_escape(value);
+                            self.taint_escape(dest, esc_srcs);
+                        }
                     }
                 }
             }
@@ -6410,6 +7073,18 @@ impl<'a> ViewRules<'a> {
             return;
         }
         let slot = self.capture_taint.entry(dest).or_default();
+        for sc in srcs {
+            if !slot.contains(&sc) {
+                slot.push(sc);
+            }
+        }
+    }
+
+    fn taint_escape(&mut self, dest: String, srcs: Vec<String>) {
+        if srcs.is_empty() {
+            return;
+        }
+        let slot = self.capture_escape_taint.entry(dest).or_default();
         for sc in srcs {
             if !slot.contains(&sc) {
                 slot.push(sc);
@@ -6440,6 +7115,7 @@ impl<'a> ViewRules<'a> {
         match self
             .capture_taint
             .iter()
+            .chain(self.capture_escape_taint.iter())
             .find(|(h, v)| v.iter().any(|r| r == root) && named.contains(*h))
         {
             Some((holder, _)) => format!(" (carried out by `{holder}`)"),
@@ -6476,7 +7152,7 @@ impl<'a> ViewRules<'a> {
         if !(target_is_static || self.ref_targets.contains(&troot)) {
             return;
         }
-        let roots = self.capture_sources(value);
+        let roots = self.capture_sources_escape(value);
         let Some(root) = roots.first().cloned() else {
             return;
         };
@@ -6539,7 +7215,7 @@ impl<'a> ViewRules<'a> {
     }
 
     fn check_capture_return(&mut self, e: &Expr) {
-        let roots = self.capture_sources(e);
+        let roots = self.capture_sources_escape(e);
         if roots.is_empty() {
             return;
         }
@@ -6581,15 +7257,9 @@ impl<'a> ViewRules<'a> {
                 self.check_captured_view_of_temp(e, resolved.as_ref());
             }
         }
-        // A coroutine frame is the third carrier, and no type says so:
-        // `Future[T]` is a raw-pointer struct, and what it holds depends on
-        // the CALLEE. Without this, `let f = show(t); spawn_local(f);`
-        // reported the dangle against `f` — true, but naming the future
-        // rather than the storage it borrows.
+        let is_coro_frame = init.is_some_and(|e| self.is_borrowing_async_frame(e));
         let borrow_roots = match init {
-            Some(e) if carries_view || self.is_borrowing_async_frame(e) => {
-                self.borrow_roots_of(e)
-            }
+            Some(e) if carries_view || is_coro_frame => self.borrow_roots_of(e),
             _ => BTreeSet::new(),
         };
         self.bind(
@@ -6598,17 +7268,52 @@ impl<'a> ViewRules<'a> {
                 ty: resolved,
                 owns_value: true,
                 borrow_roots,
+                is_coro_frame,
             },
         );
     }
 
     fn walk_block(&mut self, b: &Block) {
         self.scopes.push(HashMap::new());
+        self.scope_defers.push(Vec::new());
         for s in &b.stmts {
             self.walk_stmt(s);
         }
         if let Some(t) = &b.tail {
             self.walk_expr(t);
+            // Before popping this block's scope, check if the block's value
+            // tail escapes a view or coroutine-frame borrow of any local owned
+            // by THIS block (`return { let t = ...; t.view() };`,
+            // `let s = { let t = ...; t.view() };`, `G = { let t = ...; t.view() };`).
+            let moved_out = self.moved_out_roots(t);
+            let frame_roots = self.async_frame_roots(t);
+            let tail_roots = self.borrow_roots_of(t);
+            let block_scope = self.scopes.last().cloned().unwrap_or_default();
+            for root in tail_roots {
+                if moved_out.contains(&root) {
+                    continue;
+                }
+                if let Some(local) = block_scope.get(&root) {
+                    let from_frame = frame_roots.contains(&root);
+                    let dies = local.owns_value
+                        && (from_frame
+                            || local.ty.as_ref().is_some_and(|ty| !self.oracle.is_copy(ty)));
+                    if dies {
+                        self.err(
+                            "E0513",
+                            format!(
+                                "cannot return a view of local `{root}` out of this block: `{root}` is freed when the block ends, so the view would dangle"
+                            ),
+                            t.span,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        let defers = self.scope_defers.pop().unwrap_or_default();
+        for d in defers.iter().rev() {
+            self.walk_expr(d);
         }
         self.scopes.pop();
     }
@@ -6633,10 +7338,6 @@ impl<'a> ViewRules<'a> {
                 ..
             } => {
                 self.walk_expr(init);
-                // The decomposed value's view-typed fields outlive the
-                // statement as their own bindings, so a view captured from a
-                // temporary dangles here exactly as it does under a whole-value
-                // binding.
                 let decomposed = Type {
                     kind: TypeKind::Path(type_name.name.clone()),
                     span: init.span,
@@ -6644,8 +7345,7 @@ impl<'a> ViewRules<'a> {
                 if self.carries_view(&decomposed) {
                     self.check_captured_view_of_temp(init, Some(&decomposed));
                 }
-                // Each field binding re-owns its field of the decomposed
-                // value; its type comes from the named struct.
+                let init_roots = self.borrow_roots_of(init);
                 for f in fields {
                     let fty = self
                         .sigs
@@ -6653,12 +7353,20 @@ impl<'a> ViewRules<'a> {
                         .get(&type_name.name)
                         .and_then(|fs| fs.get(&f.name))
                         .cloned();
+                    let carries = fty
+                        .as_ref()
+                        .is_some_and(|t| Self::is_view_ty(t) || self.carries_view(t));
                     self.bind(
                         &f.name,
                         ViewLocal {
                             ty: fty,
                             owns_value: true,
-                            borrow_roots: BTreeSet::new(),
+                            borrow_roots: if carries {
+                                init_roots.clone()
+                            } else {
+                                BTreeSet::new()
+                            },
+                            is_coro_frame: false,
                         },
                     );
                 }
@@ -6668,17 +7376,54 @@ impl<'a> ViewRules<'a> {
                 self.check_returned_aggregate(e);
                 self.check_return(e);
                 self.check_capture_return(e);
+                // Re-walk active `defer`s at early return against final roots.
+                let frames: Vec<Vec<Expr>> = self.scope_defers.iter().rev().cloned().collect();
+                for frame in &frames {
+                    for d in frame.iter().rev() {
+                        self.walk_expr(d);
+                    }
+                }
             }
-            StmtKind::Return(None) => {}
+            StmtKind::Return(None) => {
+                let frames: Vec<Vec<Expr>> = self.scope_defers.iter().rev().cloned().collect();
+                for frame in &frames {
+                    for d in frame.iter().rev() {
+                        self.walk_expr(d);
+                    }
+                }
+            }
             StmtKind::While { cond, body, .. } => {
                 self.walk_expr(cond);
+                let before = self.scopes.clone();
+                let diag_mark = self.diags.len();
                 self.walk_block(body);
+                self.union_roots_from(&before);
+                self.diags.truncate(diag_mark);
+                // Pass 2 sees back-edge assignments and preserves pre-loop roots.
+                self.walk_expr(cond);
+                self.walk_block(body);
+                self.union_roots_from(&before);
             }
             StmtKind::For(f, _) => {
                 self.walk_for(f);
             }
-            StmtKind::Loop(b, _) => self.walk_block(b),
-            StmtKind::Expr(e) | StmtKind::Defer(e) | StmtKind::Assert(e) => self.walk_expr(e),
+            StmtKind::Loop(b, _) => {
+                let before = self.scopes.clone();
+                let diag_mark = self.diags.len();
+                self.walk_block(b);
+                self.union_roots_from(&before);
+                self.diags.truncate(diag_mark);
+                self.walk_block(b);
+                self.union_roots_from(&before);
+            }
+            StmtKind::Defer(e) => {
+                if let Some(frame) = self.scope_defers.last_mut() {
+                    frame.push(e.clone());
+                } else {
+                    self.walk_expr(e);
+                }
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) => self.walk_expr(e),
             StmtKind::Break | StmtKind::Continue => {}
             // Lowered away before this pass runs.
             StmtKind::IfLet { .. } | StmtKind::WhileLet { .. } | StmtKind::GuardLet { .. } => {}
@@ -6700,24 +7445,47 @@ impl<'a> ViewRules<'a> {
                 if let Some(c) = cond {
                     self.walk_expr(c);
                 }
+                let before = self.scopes.clone();
+                let diag_mark = self.diags.len();
+                self.walk_block(body);
                 for u in update {
                     self.walk_expr(u);
                 }
+                self.union_roots_from(&before);
+                self.diags.truncate(diag_mark);
                 self.walk_block(body);
+                for u in update {
+                    self.walk_expr(u);
+                }
+                self.union_roots_from(&before);
             }
             ForLoop::Range { var, iter, body } => {
                 self.walk_expr(iter);
-                // The loop variable names an element read out of the
-                // iterable; it owns no storage the frame frees.
+                let iter_roots = self.borrow_roots_of(iter);
+                let elem_ty = self.infer_ty(iter).and_then(|t| match t.kind {
+                    TypeKind::Array { elem, .. } | TypeKind::Slice(elem) => Some(*elem),
+                    TypeKind::Generic { args, .. } => args.into_iter().next(),
+                    _ => None,
+                });
+                let carries = elem_ty
+                    .as_ref()
+                    .is_none_or(|t| Self::is_view_ty(t) || self.carries_view(t));
                 self.bind(
                     &var.name,
                     ViewLocal {
-                        ty: None,
+                        ty: elem_ty,
                         owns_value: false,
-                        borrow_roots: BTreeSet::new(),
+                        borrow_roots: if carries { iter_roots } else { BTreeSet::new() },
+                        is_coro_frame: false,
                     },
                 );
+                let before = self.scopes.clone();
+                let diag_mark = self.diags.len();
                 self.walk_block(body);
+                self.union_roots_from(&before);
+                self.diags.truncate(diag_mark);
+                self.walk_block(body);
+                self.union_roots_from(&before);
             }
         }
         self.scopes.pop();
@@ -6743,6 +7511,7 @@ impl<'a> ViewRules<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 self.walk_expr(scrutinee);
                 let owned = self.scrutinee_is_owned(scrutinee);
+                let scrut_roots = self.borrow_roots_of(scrutinee);
                 let before = self.scopes.clone();
                 let mut per_arm = Vec::with_capacity(arms.len());
                 for a in arms {
@@ -6751,12 +7520,20 @@ impl<'a> ViewRules<'a> {
                     let payload_tys = self.payload_types(&a.pattern, scrutinee);
                     for n in pattern_binding_names(&a.pattern) {
                         let ty = payload_tys.get(&n).cloned();
+                        let carries = ty
+                            .as_ref()
+                            .is_none_or(|t| Self::is_view_ty(t) || self.carries_view(t));
                         self.bind(
                             &n,
                             ViewLocal {
                                 ty,
                                 owns_value: owned,
-                                borrow_roots: BTreeSet::new(),
+                                borrow_roots: if carries {
+                                    scrut_roots.clone()
+                                } else {
+                                    BTreeSet::new()
+                                },
+                                is_coro_frame: false,
                             },
                         );
                     }
@@ -6785,21 +7562,34 @@ impl<'a> ViewRules<'a> {
                 } else if target_ty.as_ref().is_some_and(|t| self.carries_view(t)) {
                     self.check_captured_view_of_temp(value, target_ty.as_ref());
                 }
-                let ExprKind::Ident(n) = &target.kind else {
-                    return;
-                };
-                let Some(ty) = self.lookup(n).and_then(|l| l.ty.clone()) else {
-                    return;
-                };
-                let roots = if Self::is_view_ty(&ty)
-                    || self.carries_view(&ty)
-                    || self.is_borrowing_async_frame(value)
-                {
-                    self.borrow_roots_of(value)
-                } else {
-                    BTreeSet::new()
-                };
-                self.set_roots(n, roots);
+                if let ExprKind::Ident(n) = &target.kind {
+                    let Some(ty) = self.lookup(n).and_then(|l| l.ty.clone()) else {
+                        return;
+                    };
+                    let is_frame = self.is_borrowing_async_frame(value);
+                    let roots = if Self::is_view_ty(&ty) || self.carries_view(&ty) || is_frame {
+                        self.borrow_roots_of(value)
+                    } else {
+                        BTreeSet::new()
+                    };
+                    self.set_roots(n, roots);
+                    for frame in self.scopes.iter_mut().rev() {
+                        if let Some(l) = frame.get_mut(Self::canonical(n)) {
+                            l.is_coro_frame = is_frame;
+                            break;
+                        }
+                    }
+                } else if let Some(root) = Self::place_root(target) {
+                    // Field / index assignment (`h.s = t.view()`, `a[0] = t.view()`):
+                    // merge the RHS's borrow roots into the enclosing aggregate binding.
+                    let is_view_store = target_ty
+                        .as_ref()
+                        .is_some_and(|t| Self::is_view_ty(t) || self.carries_view(t))
+                        || self.is_borrowing_async_frame(value);
+                    if is_view_store {
+                        self.tie_keeper_to_argument(Some(&root), value);
+                    }
+                }
             }
             // The third escape sink. Every argument leaves the frame if the
             // callee keeps it, so each is asked before it is descended into
@@ -6845,7 +7635,9 @@ fn walk_expr_children(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             f(lhs);
             f(rhs);
         }
-        ExprKind::Unary { operand, .. } => f(operand),
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Await(operand)
+        | ExprKind::Yield(operand) => f(operand),
         ExprKind::Field { receiver, .. } => f(receiver),
         ExprKind::Index { receiver, index } => {
             f(receiver);
@@ -6855,7 +7647,7 @@ fn walk_expr_children(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             f(target);
             f(value);
         }
-        ExprKind::Cast { expr, .. } => f(expr),
+        ExprKind::Cast { expr, .. } | ExprKind::CastChecked { expr, .. } => f(expr),
         ExprKind::StructLit { fields, .. }
         | ExprKind::InferredStructLit { fields }
         | ExprKind::GenericStructLit { fields, .. } => {
@@ -6865,12 +7657,33 @@ fn walk_expr_children(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
         ExprKind::ArrayLit { elements }
         | ExprKind::TupleLit { elements }
-        | ExprKind::GenericEnumCall { args: elements, .. } => {
+        | ExprKind::GenericEnumCall { args: elements, .. }
+        | ExprKind::Intrinsic { args: elements, .. } => {
             for el in elements {
                 f(el);
             }
         }
         ExprKind::ArrayFill { fill, .. } => f(fill),
+        ExprKind::InterpStr { parts } => {
+            for p in parts {
+                if let crate::ast::InterpStrPart::Expr(e) = p {
+                    f(e);
+                }
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                f(s);
+            }
+            if let Some(en) = end {
+                f(en);
+            }
+        }
+        ExprKind::Asm { operands, .. } => {
+            for op in operands {
+                f(&op.value);
+            }
+        }
         _ => {}
     }
 }
@@ -7038,9 +7851,9 @@ fn receiver_capturing_methods(prog: &Program, sigs: &SigTable) -> BTreeSet<(Stri
                 continue;
             };
             let target = &b.target.name;
-            let Some(fields) = sigs.struct_fields.get(target) else {
+            if !sigs.struct_fields.contains_key(target) {
                 continue;
-            };
+            }
             for m in &b.methods {
                 // A method returning nothing cannot carry the address out.
                 if m.return_type.is_none() {
@@ -7058,32 +7871,37 @@ fn receiver_capturing_methods(prog: &Program, sigs: &SigTable) -> BTreeSet<(Stri
                     let ExprKind::Call { callee, args, .. } = &e.kind else {
                         return;
                     };
-                    // A bound reference handed to a call: `f(this.handler)`.
+                    // A bound reference handed to a call: `f(this.handler)` or
+                    // `f(this.child.handler)`.
                     for a in args {
                         let ExprKind::Field { receiver, name } = &a.kind else {
                             continue;
                         };
-                        if !expr_is_receiver(receiver) {
+                        let Some(recv_ty) = receiver_chain_type(receiver, target, sigs) else {
                             continue;
-                        }
-                        if !fields.contains_key(&name.name)
+                        };
+                        let is_field = sigs
+                            .struct_fields
+                            .get(&recv_ty)
+                            .is_some_and(|fs| fs.contains_key(&name.name));
+                        if !is_field
                             && sigs
                                 .methods
-                                .contains_key(&format!("{target}.{}", name.name))
+                                .contains_key(&format!("{recv_ty}.{}", name.name))
                         {
                             binds = true;
                             return;
                         }
                     }
-                    // A call to an already-known capturing method on `this`
-                    // hands `this`'s address to whatever it returns.
+                    // A call to an already-known capturing method on `this` or
+                    // `this.child` hands `this`'s address to whatever it returns.
                     let ExprKind::Field { receiver, name } = &callee.kind else {
                         return;
                     };
-                    if expr_is_receiver(receiver)
-                        && set.contains(&(target.clone(), name.name.clone()))
-                    {
-                        binds = true;
+                    if let Some(recv_ty) = receiver_chain_type(receiver, target, sigs) {
+                        if set.contains(&(recv_ty, name.name.clone())) {
+                            binds = true;
+                        }
                     }
                 });
                 if binds {
@@ -7097,9 +7915,22 @@ fn receiver_capturing_methods(prog: &Program, sigs: &SigTable) -> BTreeSet<(Stri
     }
 }
 
-/// Is this expression the receiver binding itself?
-fn expr_is_receiver(e: &Expr) -> bool {
-    matches!(&e.kind, ExprKind::Ident(n) if n == "this" || n == "self")
+/// Resolve the struct type of `this` or a field chain rooted at `this`
+/// (`this.child`, `this.a.b`). Returns `None` if `e` is not rooted at `this`.
+fn receiver_chain_type(e: &Expr, root_type: &str, sigs: &SigTable) -> Option<String> {
+    match &e.kind {
+        ExprKind::Ident(n) if n == "this" || n == "self" => Some(root_type.to_string()),
+        ExprKind::Field { receiver, name } => {
+            let parent = receiver_chain_type(receiver, root_type, sigs)?;
+            let fty = sigs.struct_fields.get(&parent)?.get(&name.name)?;
+            match &fty.kind {
+                TypeKind::Path(n) => Some(n.clone()),
+                TypeKind::Generic { name, .. } => Some(name.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Run the definition-site view rules over every function and method body.
@@ -7568,6 +8399,7 @@ pub fn computed_flow_sites(prog: &Program) -> std::collections::BTreeSet<Span> {
     let oracle = CopyOracle::build(prog);
     let mut sigs = SigTable::collect(prog, &oracle);
     compute_receiver_flows(prog, &oracle, &mut sigs);
+    compute_detach_flows(prog, &mut sigs);
     // A flow only MATTERS at a header boundary when what flows is a BORROW.
     // The pass taints every non-`take` parameter, so `grow_to(ref this,
     // new_cap: usize)` records a flow too — a Copy value copied into the
@@ -7600,6 +8432,7 @@ pub fn computed_flow_sites(prog: &Program) -> std::collections::BTreeSet<Span> {
                 // facts live only in the body.
                 if sigs.fns.get(&f.name.name).is_some_and(|e| {
                     e.computed_ref_flows.iter().any(|(src, _)| borrow_pos(e, *src))
+                        || e.computed_detaches.iter().any(|b| *b)
                         || e.computed_ret_flow.is_some_and(|bits| {
                             (0..e.param_tys.len().min(64))
                                 .any(|i| bits & (1u64 << i) != 0 && ret_borrow_pos(e, i))
@@ -7611,17 +8444,18 @@ pub fn computed_flow_sites(prog: &Program) -> std::collections::BTreeSet<Span> {
             ItemKind::Impl(b) => {
                 for m in &b.methods {
                     let key = format!("{}.{}", b.target.name, m.name.name);
-                    // A kept parameter, or one whose value can be RETURNED
-                    // (`fn pick(this, s: str) -> str { return s; }`): either
-                    // fact lives only in the body.
+                    // A kept parameter, a detaching parameter, or one whose
+                    // value can be RETURNED (`fn pick(this, t: Text) -> str`):
+                    // all of those facts live only in the body.
                     if sigs.methods.get(&key).is_some_and(|e| {
                         e.computed_keeps
                             .iter()
                             .enumerate()
                             .any(|(i, k)| *k && borrow_pos(e, i))
+                            || e.computed_detaches.iter().any(|b| *b)
                             || e.computed_ret_flow.is_some_and(|bits| {
                                 (0..e.param_tys.len().min(64))
-                                    .any(|i| bits & (1u64 << i) != 0 && borrow_pos(e, i))
+                                    .any(|i| bits & (1u64 << i) != 0 && ret_borrow_pos(e, i))
                             })
                     }) {
                         out.insert(m.name.span);
@@ -7668,6 +8502,119 @@ const DETACHING_INTRINSICS: &[&str] = &["reactor_spawn_local", "thread_spawn_wit
 /// Receivers are not tracked. Nothing detaches a receiver today, and adding
 /// the case without one would be guessing at a shape no code has.
 fn compute_detach_flows(prog: &Program, sigs: &mut SigTable) {
+    fn collect_body_detaches(
+        params: &[crate::ast::Param],
+        body: &Block,
+        sigs: &SigTable,
+    ) -> Vec<bool> {
+        let mut flags = vec![false; params.len()];
+        // Track local aliases (`let g = f; spawn_local(g);`) to param indices.
+        let mut aliases: HashMap<String, u64> = HashMap::new();
+        for (j, p) in params.iter().enumerate() {
+            if j < 64 {
+                aliases.insert(p.name.name.clone(), 1u64 << j);
+            }
+        }
+        fn collect_aliases_in_block(b: &Block, aliases: &mut HashMap<String, u64>) {
+            for s in &b.stmts {
+                match &s.kind {
+                    StmtKind::Let {
+                        name,
+                        init: Some(e),
+                        ..
+                    } => {
+                        let mut bits = 0u64;
+                        for_each_expr(e, &mut |sub| {
+                            if let ExprKind::Ident(n) = &sub.kind {
+                                if let Some(&m) = aliases.get(n) {
+                                    bits |= m;
+                                }
+                            }
+                        });
+                        if bits != 0 {
+                            *aliases.entry(name.name.clone()).or_insert(0) |= bits;
+                        }
+                    }
+                    StmtKind::Expr(e) => {
+                        if let ExprKind::Assign { target, value, .. } = &e.kind {
+                            if let Some(root) = ViewRules::place_root(target) {
+                                let mut bits = 0u64;
+                                for_each_expr(value, &mut |sub| {
+                                    if let ExprKind::Ident(n) = &sub.kind {
+                                        if let Some(&m) = aliases.get(n) {
+                                            bits |= m;
+                                        }
+                                    }
+                                });
+                                if bits != 0 {
+                                    *aliases.entry(root).or_insert(0) |= bits;
+                                }
+                            }
+                        }
+                    }
+                    StmtKind::While { body, .. } | StmtKind::Loop(body, _) => {
+                        collect_aliases_in_block(body, aliases);
+                    }
+                    StmtKind::For(fl, _) => match fl {
+                        ForLoop::Range { body, .. } | ForLoop::CStyle { body, .. } => {
+                            collect_aliases_in_block(body, aliases);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        collect_aliases_in_block(body, &mut aliases);
+
+        for_each_expr_in_block(body, &mut |e| {
+            // Two shapes reach the reactor: the intrinsic itself, and a
+            // call to something already known to forward that position.
+            let (positions, args) = match &e.kind {
+                ExprKind::Intrinsic { name, args, .. }
+                    if DETACHING_INTRINSICS.contains(&name.as_str()) =>
+                {
+                    (vec![true; args.len()], args)
+                }
+                ExprKind::Call { callee, args, .. } => {
+                    let entry = match &callee.kind {
+                        ExprKind::Ident(name) => sigs.fns.get(name),
+                        ExprKind::Path { segments } if segments.len() >= 2 => {
+                            let key = format!(
+                                "{}.{}",
+                                segments[segments.len() - 2].name,
+                                segments[segments.len() - 1].name
+                            );
+                            sigs.methods.get(&key)
+                        }
+                        _ => None,
+                    };
+                    match entry {
+                        Some(entry) if entry.computed_detaches.iter().any(|b| *b) => {
+                            (entry.computed_detaches.clone(), args)
+                        }
+                        _ => return,
+                    }
+                }
+                _ => return,
+            };
+            for (i, a) in args.iter().enumerate() {
+                if !positions.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(root) = ViewRules::place_root(ViewRules::trivial_tail(a)) else {
+                    continue;
+                };
+                if let Some(&bits) = aliases.get(&root) {
+                    for (j, flag) in flags.iter_mut().enumerate() {
+                        if j < 64 && bits & (1u64 << j) != 0 {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+        });
+        flags
+    }
 
     // Monotone — a position only ever becomes detaching — so the loop
     // terminates; the bound is a guard against a future non-monotone edit,
@@ -7675,54 +8622,35 @@ fn compute_detach_flows(prog: &Program, sigs: &mut SigTable) {
     for _ in 0..8 {
         let mut changed = false;
         for item in &prog.items {
-            let ItemKind::Function(f) = &item.kind else {
-                continue;
-            };
-            if f.is_extern || f.is_declaration || f.params.is_empty() {
-                continue;
-            }
-            let mut flags = vec![false; f.params.len()];
-            for_each_expr_in_block(&f.body, &mut |e| {
-                // Two shapes reach the reactor: the intrinsic itself, and a
-                // call to something already known to forward that position.
-                let (positions, args) = match &e.kind {
-                    ExprKind::Intrinsic { name, args, .. }
-                        if DETACHING_INTRINSICS.contains(&name.as_str()) =>
-                    {
-                        (vec![true; args.len()], args)
+            match &item.kind {
+                ItemKind::Function(f) => {
+                    if f.is_extern || f.is_declaration || f.params.is_empty() {
+                        continue;
                     }
-                    ExprKind::Call { callee, args, .. } => {
-                        let ExprKind::Ident(name) = &callee.kind else {
-                            return;
-                        };
-                        match sigs.fns.get(name) {
-                            Some(entry) if entry.computed_detaches.iter().any(|b| *b) => {
-                                (entry.computed_detaches.clone(), args)
+                    let flags = collect_body_detaches(&f.params, &f.body, sigs);
+                    if let Some(e) = sigs.fns.get_mut(&f.name.name) {
+                        if flags.iter().any(|b| *b) && e.computed_detaches != flags {
+                            e.computed_detaches = flags;
+                            changed = true;
+                        }
+                    }
+                }
+                ItemKind::Impl(b) => {
+                    for m in &b.methods {
+                        if m.is_declaration || m.params.is_empty() {
+                            continue;
+                        }
+                        let flags = collect_body_detaches(&m.params, &m.body, sigs);
+                        let key = format!("{}.{}", b.target.name, m.name.name);
+                        if let Some(e) = sigs.methods.get_mut(&key) {
+                            if flags.iter().any(|b| *b) && e.computed_detaches != flags {
+                                e.computed_detaches = flags;
+                                changed = true;
                             }
-                            _ => return,
-                        }
-                    }
-                    _ => return,
-                };
-                for (i, a) in args.iter().enumerate() {
-                    if !positions.get(i).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let Some(root) = ViewRules::place_root(ViewRules::trivial_tail(a)) else {
-                        continue;
-                    };
-                    for (j, p) in f.params.iter().enumerate() {
-                        if p.name.name == root {
-                            flags[j] = true;
                         }
                     }
                 }
-            });
-            if let Some(e) = sigs.fns.get_mut(&f.name.name) {
-                if flags.iter().any(|b| *b) && e.computed_detaches != flags {
-                    e.computed_detaches = flags;
-                    changed = true;
-                }
+                _ => {}
             }
         }
         if !changed {
@@ -7822,13 +8750,14 @@ fn analyze_with_diags(prog: &Program) -> (ProgramAnalysis, Vec<(Option<String>, 
 fn dedupe_conflicts_at_one_span(diags: &mut Vec<(Option<String>, RawDiag)>) {
     const CLAIM: [&str; 4] = ["E0370", "E0380", "E0381", "E0382"];
     const READ: [&str; 2] = ["E0374", "E0383"];
-    let claimed: std::collections::BTreeSet<(u32, u32)> = diags
+    let claimed: std::collections::BTreeSet<(Option<String>, u32, u32)> = diags
         .iter()
         .filter(|(_, d)| CLAIM.contains(&d.code))
-        .map(|(_, d)| (d.primary.start, d.primary.end))
+        .map(|(origin, d)| (origin.clone(), d.primary.start, d.primary.end))
         .collect();
-    diags.retain(|(_, d)| {
-        !READ.contains(&d.code) || !claimed.contains(&(d.primary.start, d.primary.end))
+    diags.retain(|(origin, d)| {
+        !READ.contains(&d.code)
+            || !claimed.contains(&(origin.clone(), d.primary.start, d.primary.end))
     });
 }
 
@@ -7875,6 +8804,76 @@ impl Analyzer<'_> {
         self.walk_body(name, body, state)
     }
 
+    fn snapshot_borrow_env(
+        &self,
+    ) -> (
+        BTreeMap<Place, std::collections::BTreeMap<String, Span>>,
+        HashMap<String, Vec<Place>>,
+        HashMap<String, BTreeSet<String>>,
+    ) {
+        (
+            self.live_borrows.clone(),
+            self.binding_borrows_from.clone(),
+            self.storage_aliases.clone(),
+        )
+    }
+
+    fn restore_borrow_env(
+        &mut self,
+        snap: &(
+            BTreeMap<Place, std::collections::BTreeMap<String, Span>>,
+            HashMap<String, Vec<Place>>,
+            HashMap<String, BTreeSet<String>>,
+        ),
+    ) {
+        self.live_borrows = snap.0.clone();
+        self.binding_borrows_from = snap.1.clone();
+        self.storage_aliases = snap.2.clone();
+    }
+
+    /// Union-merge branch borrow environments across all non-diverging paths,
+    /// so releasing a borrow on one branch (`if cond { v = ""; }`) never wipes
+    /// a borrow that remains live on another branch.
+    fn merge_borrow_envs(
+        &mut self,
+        envs: &[(
+            BTreeMap<Place, std::collections::BTreeMap<String, Span>>,
+            HashMap<String, Vec<Place>>,
+            HashMap<String, BTreeSet<String>>,
+        )],
+        diverges: &[bool],
+    ) {
+        let mut live: BTreeMap<Place, std::collections::BTreeMap<String, Span>> = BTreeMap::new();
+        let mut from: HashMap<String, Vec<Place>> = HashMap::new();
+        let mut aliases: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let any_live = diverges.iter().any(|d| !*d);
+        for (env, div) in envs.iter().zip(diverges.iter()) {
+            if any_live && *div {
+                continue;
+            }
+            for (p, bs) in &env.0 {
+                let entry = live.entry(p.clone()).or_default();
+                for (b, sp) in bs {
+                    entry.entry(b.clone()).or_insert(*sp);
+                }
+            }
+            for (b, ps) in &env.1 {
+                let entry = from.entry(b.clone()).or_default();
+                for p in ps {
+                    if !entry.contains(p) {
+                        entry.push(p.clone());
+                    }
+                }
+            }
+            for (k, vs) in &env.2 {
+                aliases.entry(k.clone()).or_default().extend(vs.iter().cloned());
+            }
+        }
+        self.live_borrows = live;
+        self.binding_borrows_from = from;
+        self.storage_aliases = aliases;
+    }
+
     fn walk_body(
         &mut self,
         name: &str,
@@ -7889,10 +8888,15 @@ impl Analyzer<'_> {
         });
 
         let nll = self.nll_release_schedule(body);
+        let mut defers: Vec<&Expr> = Vec::new();
         for (i, stmt) in body.stmts.iter().enumerate() {
-            self.nll_cond_release = self.cond_only_releases(stmt, &nll[i]);
-            self.apply_stmt(stmt, &mut state);
-            self.nll_cond_release = None;
+            if let StmtKind::Defer(e) = &stmt.kind {
+                defers.push(e);
+            } else {
+                self.nll_cond_release = self.cond_only_releases(stmt, &nll[i]);
+                self.apply_stmt(stmt, &mut state);
+                self.nll_cond_release = None;
+            }
             // NLL: end borrows whose last mention was this statement.
             for name in &nll[i] {
                 self.drop_borrower(name, &mut state);
@@ -7903,9 +8907,12 @@ impl Analyzer<'_> {
             });
         }
         if let Some(tail) = &body.tail {
-            self.nll_cond_release = self.tail_cond_releases(tail);
+            self.nll_cond_release = self.tail_cond_releases(tail, None);
             self.apply_expr(tail, &mut state);
             self.nll_cond_release = None;
+        }
+        for d in defers.into_iter().rev() {
+            self.apply_expr(d, &mut state);
         }
         points.push(PointSnapshot {
             label: "exit".into(),
@@ -8037,7 +9044,15 @@ impl Analyzer<'_> {
                         }
                     }
                 }
-                self.apply_expr(init, state);
+                match &init.kind {
+                    ExprKind::Ident(src)
+                        if borrow_sources.is_empty() && self.binding_is_non_copy(src) =>
+                    {
+                        let src = src.clone();
+                        self.apply_move_of_binding(&src, init.span, state);
+                    }
+                    _ => self.apply_expr(init, state),
+                }
                 for f in fields {
                     self.binding_types
                         .insert(f.name.clone(), BindingType::Unknown);
@@ -8068,34 +9083,57 @@ impl Analyzer<'_> {
                     update,
                     body,
                 } => {
+                    let outer = state.clone();
+                    let saved_bt = self.binding_types.clone();
+                    let saved_it = self.inferred_types.clone();
+                    let mut init_decls: std::collections::BTreeSet<String> =
+                        std::collections::BTreeSet::new();
                     if let Some(i) = init {
+                        if let StmtKind::Let { name, .. } = &i.kind {
+                            init_decls.insert(name.name.clone());
+                        }
                         self.apply_stmt(i, state);
                     }
                     if let Some(c) = cond {
                         self.apply_expr(c, state);
                     }
+                    self.walk_loop_body(body, state);
                     for u in update {
                         self.apply_expr(u, state);
                     }
-                    self.walk_loop_body(body, state);
+                    // Scope exit for C-style `for` `init` bindings: check E0514
+                    // and release borrows held by loop-init bindings.
+                    self.exit_local_scope(&outer, &init_decls, state);
+                    self.binding_types = saved_bt;
+                    self.inferred_types = saved_it;
                 }
                 ForLoop::Range { var, iter, body } => {
                     self.apply_expr(iter, state);
-                    // Range loop var is the range's element type. For
-                    // numeric ranges (the only kind C+ has today) it's
-                    // some integer — always Copy. Record as i32 so the
-                    // oracle answers "Copy" without us guessing the width.
-                    let synth = Type {
-                        kind: TypeKind::Path("i32".to_string()),
-                        span: var.span,
-                    };
+                    let saved_bt = self.binding_types.clone();
+                    let saved_it = self.inferred_types.clone();
+                    let elem_ty = self
+                        .infer_expr_type(iter)
+                        .and_then(|t| match t.kind {
+                            TypeKind::Generic { args, .. } => args.into_iter().next(),
+                            TypeKind::Array { elem, .. } | TypeKind::Slice(elem) => Some(*elem),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| Type {
+                            kind: TypeKind::Path("i32".to_string()),
+                            span: var.span,
+                        });
                     self.binding_types
-                        .insert(var.name.clone(), BindingType::Known(synth));
+                        .insert(var.name.clone(), BindingType::Known(elem_ty));
+                    let pre_loop = state.clone();
+                    let pre_env = self.snapshot_borrow_env();
                     let mut body_state = state.clone();
                     body_state.insert(Place::root(&var.name), PlaceState::Owned);
-                    let pre_loop = state.clone();
                     self.walk_block_in_scope(body, &mut body_state, &pre_loop);
+                    let after_env = self.snapshot_borrow_env();
+                    self.merge_borrow_envs(&[pre_env, after_env], &[false, false]);
                     *state = merge_branches(&pre_loop, &[&pre_loop, &body_state], &[false, false]);
+                    self.binding_types = saved_bt;
+                    self.inferred_types = saved_it;
                 }
             },
             StmtKind::Loop(b, _) => self.walk_loop_body(b, state),
@@ -8328,7 +9366,11 @@ impl Analyzer<'_> {
     /// — which would release the borrow before code that still reads it. This
     /// releases at the one point that is both after the last read and before
     /// the arms, which is a point only the expression walk can see.
-    fn tail_cond_releases(&self, tail: &Expr) -> Option<(Span, Vec<String>)> {
+    fn tail_cond_releases(
+        &self,
+        tail: &Expr,
+        local_only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Option<(Span, Vec<String>)> {
         use std::collections::BTreeSet;
         let ExprKind::If {
             cond,
@@ -8357,11 +9399,18 @@ impl Analyzer<'_> {
                 }
             });
         }
-        // Only actual borrowers: this set is not filtered by a release
-        // schedule, so it is narrowed to the bindings that hold a loan at all.
+        // Only actual non-Drop borrowers that are local to this block (never
+        // outer bindings, which may be used after a nested block finishes!).
         let names: Vec<String> = in_cond
             .into_iter()
-            .filter(|n| !in_arms.contains(n) && self.binding_borrows_from.contains_key(n))
+            .filter(|n| {
+                !in_arms.contains(n)
+                    && self.binding_borrows_from.contains_key(n)
+                    && local_only.is_none_or(|locs| locs.contains(n))
+                    && !self
+                        .binding_type(n)
+                        .is_some_and(|t| self.oracle.type_has_drop(t))
+            })
             .collect();
         if names.is_empty() {
             return None;
@@ -8369,53 +9418,35 @@ impl Analyzer<'_> {
         Some((tail.span, names))
     }
 
-    /// Walk a block whose state must be scope-restricted to bindings that
-    /// existed at `outer`. Bindings introduced inside the block are
-    /// discarded from `state` on exit so they don't leak to subsequent
-    /// statements.
-    fn walk_block_in_scope(
+    /// Exit a lexical scope whose enclosing state was `outer`, releasing
+    /// borrows held by dying bindings and emitting E0514 for any dying owner
+    /// still borrowed by an outer binding.
+    ///
+    /// `local_decls` explicitly names bindings declared inside this scope so
+    /// nested-scope shadowing (`let x = ...` when outer already has `x`) still
+    /// treats the inner `x` as dying, while sub-places of outer bindings
+    /// (`Place("p.a")` when outer has `Place("p")`) do NOT misclassify `"p"`
+    /// as dying.
+    fn exit_local_scope(
         &mut self,
-        b: &Block,
-        state: &mut BTreeMap<Place, PlaceState>,
         outer: &BTreeMap<Place, PlaceState>,
+        local_decls: &std::collections::BTreeSet<String>,
+        state: &mut BTreeMap<Place, PlaceState>,
     ) {
-        let nll = self.nll_release_schedule(b);
-        for (i, s) in b.stmts.iter().enumerate() {
-            self.nll_cond_release = self.cond_only_releases(s, &nll[i]);
-            self.apply_stmt(s, state);
-            self.nll_cond_release = None;
-            // NLL: this statement was the last mention of these borrowers —
-            // their borrows end here, not at scope exit.
-            for name in &nll[i] {
-                self.drop_borrower(name, state);
-            }
-        }
-        if let Some(t) = &b.tail {
-            self.nll_cond_release = self.tail_cond_releases(t);
-            self.apply_expr(t, state);
-            self.nll_cond_release = None;
-        }
-        // 5BC.3b: release any borrows held by bindings that are about to
-        // be dropped (block-local bindings not present in `outer`).
-        // This decrements the source-place's `BorrowedShared(N)` count or
-        // restores it to `Owned` when the last borrower dies.
-        let dying: std::collections::BTreeSet<String> = state
+        let outer_roots: std::collections::BTreeSet<String> =
+            outer.keys().map(|k| k.root.clone()).collect();
+        let mut dying: std::collections::BTreeSet<String> = state
             .keys()
-            .filter(|k| !outer.contains_key(*k))
+            .filter(|k| !outer_roots.contains(&k.root))
             .map(|k| k.root.clone())
             .collect();
+        dying.extend(local_decls.iter().cloned());
         for borrower in &dying {
             self.drop_borrower(borrower, state);
         }
         self.forget_storage_aliases(dying.iter());
-        // E0514 (memory-model contract §3.3): a block-local owner may not
-        // die while a borrower declared outside the block still holds a
-        // view of it. Dying borrowers released their claims above, so any
-        // borrower still registered against a dying place outlives its
-        // owner — the view dangles the moment the block ends. One report
-        // per owner root; the edges are then dropped so a reported escape
-        // doesn't cascade into unrelated E0372/E0383 noise.
-        let mut escaped_owners: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut escaped_owners: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut escapes: Vec<(String, String, Span)> = Vec::new();
         for (place, borrowers) in self.live_borrows.iter() {
             if !dying.contains(&place.root) || !escaped_owners.insert(place.root.clone()) {
@@ -8446,19 +9477,113 @@ impl Analyzer<'_> {
                 label: None,
             });
         }
+        // Only remove live_borrows for non-shadowed dying roots; if a local
+        // shadowed an outer variable, restore the outer variable's state below.
         self.live_borrows.retain(|p, _| !dying.contains(&p.root));
-        // Drop branch-local bindings (keys not in `outer`).
-        state.retain(|k, _| outer.contains_key(k));
+        state.retain(|k, _| outer_roots.contains(&k.root) && !local_decls.contains(&k.root));
+        for (k, v) in outer {
+            if local_decls.contains(&k.root) {
+                state.insert(k.clone(), v.clone());
+            }
+        }
     }
 
-    /// Loop body: state changes inside the body merge back with pre-loop
-    /// state via `merge_branches`, modeling "body might not run." Any
-    /// move inside the body becomes `MaybePartial` post-loop.
+    /// Walk a block whose state must be scope-restricted to bindings that
+    /// existed at `outer`. Bindings introduced inside the block are
+    /// discarded from `state` on exit so they don't leak to subsequent
+    /// statements.
+    fn walk_block_in_scope(
+        &mut self,
+        b: &Block,
+        state: &mut BTreeMap<Place, PlaceState>,
+        outer: &BTreeMap<Place, PlaceState>,
+    ) {
+        let saved_bt = self.binding_types.clone();
+        let saved_it = self.inferred_types.clone();
+        let mut local_decls: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut defer_mentions: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Let { name, .. } => {
+                    local_decls.insert(name.name.clone());
+                }
+                StmtKind::LetDestructure { fields, .. } => {
+                    for f in fields {
+                        local_decls.insert(f.name.clone());
+                    }
+                }
+                StmtKind::Defer(e) => {
+                    crate::ast::visit_exprs(e, &mut |x| {
+                        if let ExprKind::Ident(n) = &x.kind {
+                            defer_mentions.insert(n.clone());
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        let nll = self.nll_release_schedule(b);
+        let mut defers: Vec<&Expr> = Vec::new();
+        for (i, s) in b.stmts.iter().enumerate() {
+            if let StmtKind::Defer(e) = &s.kind {
+                defers.push(e);
+            } else {
+                self.nll_cond_release = self.cond_only_releases(s, &nll[i]);
+                self.apply_stmt(s, state);
+                self.nll_cond_release = None;
+            }
+            // NLL: this statement was the last mention of these borrowers —
+            // their borrows end here, not at scope exit.
+            for name in &nll[i] {
+                self.drop_borrower(name, state);
+            }
+        }
+        if let Some(t) = &b.tail {
+            let eligible_locals: std::collections::BTreeSet<String> = local_decls
+                .difference(&defer_mentions)
+                .cloned()
+                .collect();
+            self.nll_cond_release = self.tail_cond_releases(t, Some(&eligible_locals));
+            self.apply_expr(t, state);
+            self.nll_cond_release = None;
+        }
+        for d in defers.into_iter().rev() {
+            self.apply_expr(d, state);
+        }
+        self.exit_local_scope(outer, &local_decls, state);
+        self.binding_types = saved_bt;
+        self.inferred_types = saved_it;
+    }
+
+    /// Loop body: two-pass walk modeling the back-edge (borrows/moves from
+    /// iteration 1 are visible at the start of iteration 2) and merging with
+    /// pre-loop state ("body might run 0 times").
     fn walk_loop_body(&mut self, b: &Block, state: &mut BTreeMap<Place, PlaceState>) {
         let pre_loop = state.clone();
-        let mut body_state = state.clone();
-        self.walk_block_in_scope(b, &mut body_state, &pre_loop);
+        let pre_env = self.snapshot_borrow_env();
+
+        // Pass 1 (silent): discover borrows and moves that survive to the
+        // back-edge of the loop.
+        let diag_mark = self.diags.len();
+        let mut p1_state = pre_loop.clone();
+        self.walk_block_in_scope(b, &mut p1_state, &pre_loop);
+        let p1_env = self.snapshot_borrow_env();
+        self.diags.truncate(diag_mark);
+
+        // Merge pre-loop + pass-1 back-edge state as input to Pass 2 so any
+        // mutation/move earlier in iteration 2 sees borrows established later
+        // in iteration 1.
+        let mut p2_entry = merge_branches(&pre_loop, &[&pre_loop, &p1_state], &[false, false]);
+        self.merge_borrow_envs(&[pre_env.clone(), p1_env], &[false, false]);
+
+        let mut body_state = p2_entry.clone();
+        self.walk_block_in_scope(b, &mut body_state, &p2_entry);
+        let after_env = self.snapshot_borrow_env();
+        self.merge_borrow_envs(&[pre_env, after_env], &[false, false]);
         *state = merge_branches(&pre_loop, &[&pre_loop, &body_state], &[false, false]);
+        let _ = &mut p2_entry;
     }
 
     fn apply_expr(&mut self, e: &Expr, state: &mut BTreeMap<Place, PlaceState>) {
@@ -8511,10 +9636,18 @@ impl Analyzer<'_> {
             ExprKind::Field { .. } | ExprKind::Index { .. } if place_from_expr(e).is_some() => {
                 let place = place_from_expr(e).unwrap();
                 self.record_place_read(&place, e.span, state);
-                // Sub-expressions of an Index (the index expr) need
-                // their own walk because index isn't part of the place.
-                if let ExprKind::Index { index, .. } = &e.kind {
-                    self.apply_expr(index, state);
+                // Walk ALL index sub-expressions along the place chain (including
+                // inner ones like `arr[expr].field` or `m[r][c]`).
+                let mut cur = e;
+                loop {
+                    match &cur.kind {
+                        ExprKind::Field { receiver, .. } => cur = receiver,
+                        ExprKind::Index { receiver, index } => {
+                            self.apply_expr(index, state);
+                            cur = receiver;
+                        }
+                        _ => break,
+                    }
                 }
             }
 
@@ -8558,25 +9691,27 @@ impl Analyzer<'_> {
                     }
                 }
                 let pre = state.clone();
+                let pre_env = self.snapshot_borrow_env();
                 let mut then_state = pre.clone();
                 self.walk_block_in_scope(then, &mut then_state, &pre);
+                let then_env = self.snapshot_borrow_env();
                 let then_diverges = crate::lower::block_diverges(then);
 
-                let (else_state, else_diverges) = match else_branch {
+                self.restore_borrow_env(&pre_env);
+                let (else_state, else_env, else_diverges) = match else_branch {
                     Some(eb) => {
                         let mut s = pre.clone();
                         self.apply_expr(eb, &mut s);
-                        // Branch-restrict on the else expression too —
-                        // expr blocks (Block / If) introduce their own
-                        // scopes via the inner walk_block_in_scope call;
-                        // for non-block exprs the state is already in the
-                        // pre keyset.
-                        s.retain(|k, _| pre.contains_key(k));
-                        (s, crate::lower::expr_diverges(eb))
+                        let env = self.snapshot_borrow_env();
+                        let pre_roots: std::collections::BTreeSet<String> =
+                            pre.keys().map(|k| k.root.clone()).collect();
+                        s.retain(|k, _| pre_roots.contains(&k.root));
+                        (s, env, crate::lower::expr_diverges(eb))
                     }
-                    None => (pre.clone(), false),
+                    None => (pre.clone(), pre_env, false),
                 };
 
+                self.merge_borrow_envs(&[then_env, else_env], &[then_diverges, else_diverges]);
                 *state = merge_branches(
                     &pre,
                     &[&then_state, &else_state],
@@ -8584,9 +9719,22 @@ impl Analyzer<'_> {
                 );
             }
             ExprKind::Call { callee, args, .. } => self.apply_call(callee, args, state),
-            ExprKind::Binary { lhs, rhs, .. } => {
+            ExprKind::Binary { op, lhs, rhs } => {
                 self.apply_expr(lhs, state);
-                self.apply_expr(rhs, state);
+                if matches!(op, crate::ast::BinOp::And | crate::ast::BinOp::Or) {
+                    // Short-circuit RHS executes conditionally: merge pre-RHS
+                    // and post-RHS states + borrow envs so a borrow release in
+                    // RHS cannot wipe borrows when RHS is skipped.
+                    let pre = state.clone();
+                    let pre_env = self.snapshot_borrow_env();
+                    let mut rhs_state = pre.clone();
+                    self.apply_expr(rhs, &mut rhs_state);
+                    let rhs_env = self.snapshot_borrow_env();
+                    self.merge_borrow_envs(&[pre_env, rhs_env], &[false, false]);
+                    *state = merge_branches(&pre, &[&pre, &rhs_state], &[false, false]);
+                } else {
+                    self.apply_expr(rhs, state);
+                }
             }
             ExprKind::Unary { operand, .. } => self.apply_expr(operand, state),
             ExprKind::Range { start, end, .. } => {
@@ -8629,13 +9777,53 @@ impl Analyzer<'_> {
                 // Rule E-VIEW on REASSIGNMENT (mirror of the `StmtKind::Let`
                 // arm): classify the value's borrow sources *before* the walk,
                 // so a view-returning RHS (`s = t.view()`) records the target
-                // as a borrower of the owner. Without this, `s = t.view();`
-                // left the owner `Owned` with zero borrows, so safe code could
-                // move/drop it out from under the still-live view (`let t2 =
-                // t;`) — a use-after-free the `let s: str = t.view();` form
-                // already rejects (E0372).
-                let borrow_sources = self.classify_borrow_source(value);
-                self.apply_expr(value, state);
+                // as a borrower of the owner.
+                let mut borrow_sources = self.classify_borrow_source(value);
+                // Bare-coercion arm on `s = t;` / `w.s = t;`: when the target
+                // is view-typed (`str`/slice) and `value` is a non-Copy place,
+                // coerce owner -> view without moving `t`.
+                let target_is_view = match &target.kind {
+                    ExprKind::Ident(name) => self
+                        .binding_type(name)
+                        .map(|t| self.oracle.is_view_ty(t))
+                        .unwrap_or(false),
+                    _ => self
+                        .infer_expr_type(target)
+                        .map(|t| self.oracle.is_view_ty(&t))
+                        .unwrap_or(false),
+                };
+                if borrow_sources.is_empty() && target_is_view {
+                    if let Some(place) = place_from_expr(value) {
+                        if self.binding_is_non_copy(&place.root) {
+                            borrow_sources = vec![(place, BorrowFlavor::Shared)];
+                        }
+                    }
+                }
+                match &value.kind {
+                    ExprKind::Ident(src)
+                        if borrow_sources.is_empty() && self.binding_is_non_copy(src) =>
+                    {
+                        let src = src.clone();
+                        self.apply_move_of_binding(&src, value.span, state);
+                    }
+                    _ => self.apply_expr(value, state),
+                }
+                // Re-check writes after evaluating `value` in case `value`
+                // itself established a borrow on `target` (`x = { v = x.view(); mk() }`).
+                if !matches!(&value.kind, ExprKind::Ident(_)) {
+                    let prev_diags = self.diags.len();
+                    self.check_write_against_borrows(target, state);
+                    // Avoid duplicate E0381 at the exact same span if the pre-check fired.
+                    if self.diags.len() > prev_diags {
+                        let new_d = self.diags.last().unwrap().clone();
+                        if self.diags[..prev_diags]
+                            .iter()
+                            .any(|d| d.code == new_d.code && d.primary == new_d.primary)
+                        {
+                            self.diags.pop();
+                        }
+                    }
+                }
                 // v0.0.28: the heal has to be re-tested AFTER the value, because
                 // the value is what performs the move in the self-consuming
                 // form `x = f(x)` — `f` takes ownership and hands back a new
@@ -8713,7 +9901,7 @@ impl Analyzer<'_> {
                     // per-projection borrower tracking.
                     if let Some(root_place) = place_from_expr(target) {
                         if !root_place.projections.is_empty() {
-                            self.acquire_borrows(
+                            self.extend_borrows(
                                 borrow_sources,
                                 &root_place.root,
                                 target.span,
@@ -8729,9 +9917,17 @@ impl Analyzer<'_> {
             ExprKind::StructLit { fields, .. }
             | ExprKind::InferredStructLit { fields }
             | ExprKind::GenericStructLit { fields, .. } => {
+                // Pin views produced by earlier fields while checking later
+                // fields so `Pair { a: t.view(), b: eat(t) }` fires E0372.
+                let agg_tmp = format!("__agg_tmp_{}", e.span.start);
                 for f in fields {
+                    let srcs = self.classify_borrow_source(&f.value);
                     self.apply_aggregate_element(&f.value, state);
+                    if !srcs.is_empty() {
+                        self.extend_borrows(srcs, &agg_tmp, f.value.span, state);
+                    }
                 }
+                self.drop_borrower(&agg_tmp, state);
             }
             ExprKind::Field { receiver, .. } => self.apply_expr(receiver, state),
             ExprKind::ArrayFill { fill, .. } => {
@@ -8742,59 +9938,87 @@ impl Analyzer<'_> {
                 args: elements,
                 ..
             } => {
-                // Enum-variant constructors capture payloads by value (moves);
-                // this node also encodes generic-struct ASSOCIATED-fn calls,
-                // whose args follow the callee's param modes — those stay
-                // plain reads (conservative).
                 let is_enum_ctor = self.sigs.enums.contains(&enum_name.name);
+                let agg_tmp = format!("__agg_tmp_{}", e.span.start);
                 for el in elements {
+                    let srcs = self.classify_borrow_source(el);
                     if is_enum_ctor {
                         self.apply_aggregate_element(el, state);
                     } else {
                         self.apply_expr(el, state);
                     }
+                    if !srcs.is_empty() {
+                        self.extend_borrows(srcs, &agg_tmp, el.span, state);
+                    }
                 }
+                self.drop_borrower(&agg_tmp, state);
             }
             ExprKind::ArrayLit { elements } | ExprKind::TupleLit { elements } => {
+                let agg_tmp = format!("__agg_tmp_{}", e.span.start);
                 for el in elements {
+                    let srcs = self.classify_borrow_source(el);
                     self.apply_aggregate_element(el, state);
+                    if !srcs.is_empty() {
+                        self.extend_borrows(srcs, &agg_tmp, el.span, state);
+                    }
                 }
+                self.drop_borrower(&agg_tmp, state);
             }
             ExprKind::Index { receiver, index } => {
                 self.apply_expr(receiver, state);
                 self.apply_expr(index, state);
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.apply_expr(scrutinee, state);
+                let binds_payload = arms
+                    .iter()
+                    .any(|a| !pattern_binding_names(&a.pattern).is_empty());
+                if binds_payload {
+                    if let ExprKind::Ident(src) = &scrutinee.kind {
+                        if self.binding_is_non_copy(src) {
+                            let src = src.clone();
+                            self.apply_move_of_binding(&src, scrutinee.span, state);
+                        } else {
+                            self.apply_expr(scrutinee, state);
+                        }
+                    } else {
+                        self.apply_expr(scrutinee, state);
+                    }
+                } else {
+                    self.apply_expr(scrutinee, state);
+                }
                 if arms.is_empty() {
                     return;
                 }
                 let pre = state.clone();
+                let pre_env = self.snapshot_borrow_env();
+                let saved_bt = self.binding_types.clone();
+                let saved_it = self.inferred_types.clone();
                 let mut arm_states = Vec::with_capacity(arms.len());
+                let mut arm_envs = Vec::with_capacity(arms.len());
                 let mut arm_diverges = Vec::with_capacity(arms.len());
                 for a in arms {
+                    self.restore_borrow_env(&pre_env);
+                    self.binding_types = saved_bt.clone();
+                    self.inferred_types = saved_it.clone();
                     let mut s = pre.clone();
-                    // Pattern bindings are scope-local to the arm (we
-                    // don't register them in `state` at all — they aren't
-                    // visible from outside the arm). For tracking inside
-                    // the arm, the existing `apply_expr` walk on the arm
-                    // body is enough.
-                    //
-                    // Unannotated-binding inference: payload bindings get
-                    // their DECLARED positional types (generic enums
-                    // substituted via the pattern's type args, else via
-                    // the scrutinee's), so a payload-bound receiver still
-                    // resolves its methods. Shadowing is E0363, so a
-                    // per-arm overwrite is exact for this arm's body.
+                    let pat_names: std::collections::BTreeSet<String> =
+                        pattern_binding_names(&a.pattern).into_iter().collect();
                     self.register_pattern_types(&a.pattern, scrutinee);
+                    for n in &pat_names {
+                        s.insert(Place::root(n), PlaceState::Owned);
+                    }
                     self.apply_expr(&a.body, &mut s);
-                    // Pattern bindings live in no `state`, so the arm's end
-                    // is their scope exit for the alias table.
-                    self.forget_storage_aliases(pattern_binding_names(&a.pattern).iter());
-                    s.retain(|k, _| pre.contains_key(k));
+                    // Scope exit for pattern bindings (works for both block and
+                    // short-form arms, checking E0514 when a pattern binding is
+                    // borrowed by an outer variable!).
+                    self.exit_local_scope(&pre, &pat_names, &mut s);
+                    arm_envs.push(self.snapshot_borrow_env());
                     arm_diverges.push(crate::lower::expr_diverges(&a.body));
                     arm_states.push(s);
                 }
+                self.binding_types = saved_bt;
+                self.inferred_types = saved_it;
+                self.merge_borrow_envs(&arm_envs, &arm_diverges);
                 let refs: Vec<&BTreeMap<Place, PlaceState>> = arm_states.iter().collect();
                 *state = merge_branches(&pre, &refs, &arm_diverges);
             }
@@ -9075,20 +10299,26 @@ impl Analyzer<'_> {
 
         let mut move_flags: Option<Vec<bool>> = match &callee.kind {
             ExprKind::Ident(name) => self.sigs.fn_param_moves(name).cloned(),
+            ExprKind::Path { segments } if segments.len() == 2 => self
+                .sigs
+                .method_entry(&segments[0].name, &segments[1].name)
+                .map(|e| e.param_moves.clone()),
             _ => None,
         };
-        // Slice 6BC.1: per-parameter `ref` flags for the callee, parallel
-        // to `move_flags`. None for non-Ident callees and unknown fns —
-        // matches the conservative gate Phase 5 already applies.
         let mut mut_flags: Option<Vec<bool>> = match &callee.kind {
             ExprKind::Ident(name) => self.sigs.fn_param_muts(name).cloned(),
+            ExprKind::Path { segments } if segments.len() == 2 => self
+                .sigs
+                .method_entry(&segments[0].name, &segments[1].name)
+                .map(|e| e.param_muts.clone()),
             _ => None,
         };
-        // Parallel to `move_flags`: the callee's WRITTEN parameter types, which
-        // is how the move loop below tells an unconditional `take Text` from a
-        // `take T` whose move depends on what the caller passed.
         let mut param_tys: Option<Vec<Type>> = match &callee.kind {
             ExprKind::Ident(name) => self.sigs.fn_param_tys(name).cloned(),
+            ExprKind::Path { segments } if segments.len() == 2 => self
+                .sigs
+                .method_entry(&segments[0].name, &segments[1].name)
+                .map(|e| e.param_tys.clone()),
             _ => None,
         };
         // Handle-projection Tier 2: an indirect call through a fn-pointer
@@ -9186,28 +10416,26 @@ impl Analyzer<'_> {
                     }
                 }
             } else if let Some(place) = place_from_expr(receiver) {
-                // Field-path receiver (`holder.field.set(k)`): resolve the
-                // receiver's type through the declared-field table so the
-                // keeps tie still lands — the borrower is the ROOT binding
-                // (over-approximate and sound: pinning the whole aggregate
-                // pins the field). Claims/flags stay Ident-only; this
-                // branch only feeds the §5 tie. The final field may be
-                // Path- or Generic-typed (`panel.names: Vec[str]`).
-                let mut ty: Option<TypeKind> = self.binding_type(&place.root).map(|t| t.kind.clone());
-                for proj in &place.projections {
-                    let (Some(TypeKind::Path(t)), Projection::Field(f)) = (ty.as_ref(), proj)
-                    else {
-                        ty = None;
-                        break;
-                    };
-                    ty = self
-                        .sigs
-                        .struct_fields
-                        .get(t)
-                        .and_then(|fs| fs.get(f).map(|ft| ft.kind.clone()));
-                }
-                if let Some(kind) = ty {
-                    if let Some(tie) = self.keeps_flags_for_receiver_ty(&kind, &method.name) {
+                // Field/index-path receiver (`holder.field.set(k)`,
+                // `vecs[0].push(k)`): resolve the receiver's type so BOTH the
+                // keeps tie AND method `move_flags`/`mut_flags`/`receiver_claim`
+                // fire identically to bare-ident receivers.
+                if let Some(recv_ty) = self.infer_expr_type(receiver) {
+                    if let Some(type_name) = Self::type_name_of(&recv_ty.kind) {
+                        if let Some(entry) = self.sigs.method_entry(&type_name, &method.name).cloned() {
+                            if move_flags.is_none() {
+                                move_flags = Some(entry.param_moves.clone());
+                                param_tys = Some(entry.param_tys.clone());
+                            }
+                            if mut_flags.is_none() {
+                                mut_flags = Some(entry.param_muts.clone());
+                            }
+                            receiver_claim = entry.receiver_claim.map(|k| (k, &**receiver));
+                        }
+                    }
+                    if let Some(tie) =
+                        self.keeps_flags_for_receiver_ty(&recv_ty.kind, &method.name)
+                    {
                         keeps_this_tie = Some((place.root.clone(), tie));
                     }
                 }
@@ -9282,6 +10510,17 @@ impl Analyzer<'_> {
                 }
             }
             self.apply_expr(arg, state);
+        }
+
+        // `take this` consumes the receiver binding (transitions to Moved and
+        // drops borrows held by it).
+        if let Some((ClaimKind::Move, recv_expr)) = receiver_claim {
+            if let ExprKind::Ident(recv_name) = &recv_expr.kind {
+                if self.binding_is_non_copy(recv_name) {
+                    let rn = recv_name.clone();
+                    self.apply_move_of_binding(&rn, recv_expr.span, state);
+                }
+            }
         }
 
         // Memory-model contract §5: a `#[keeps(this)]` method stores its
@@ -9562,36 +10801,40 @@ impl Analyzer<'_> {
                         }
                     }
                 } else if matches!(rc.kind, ClaimKind::Exclusive | ClaimKind::Move) {
-                    // Sibling with no direct claim: fire ONLY when the arg
-                    // is the receiver's whole place passed bare (a by-ptr
-                    // borrow live for the call, `h.poke(h)`). An arg that
-                    // merely READS the place while evaluating
-                    // (`this.grow(this._cap * 2)`, `this.helper(this.len())`)
-                    // finishes before the call begins and its value is a
-                    // copy — temporally safe, and ubiquitous in method
-                    // bodies, so the deep expression scan is deliberately
-                    // NOT applied to receivers.
-                    if let Some(ap) = place_from_expr(arg) {
-                        if matches!(rc.place.overlap(&ap), PlaceOverlap::Same)
+                    // Sibling with no direct claim: fire when the arg borrows
+                    // an overlapping place (e.g. `h.poke(h)`, `p.mutate(p.left)`)
+                    // OR yields a view rooted in the receiver (`t.push(t.view())`),
+                    // because that borrow stays live during the mutating call.
+                    let direct_overlap = place_from_expr(arg).is_some_and(|ap| {
+                        !matches!(rc.place.overlap(&ap), PlaceOverlap::Disjoint)
                             && self.binding_is_non_copy(&ap.root)
-                        {
-                            let name = &rc.place.root;
-                            self.diags.push(RawDiag {
-                                code: "E0381",
-                                message: format!(
-                                    "cannot pass `{name}` by borrow while it is the call's receiver"
+                            && self
+                                .infer_expr_type(arg)
+                                .map(|t| !self.oracle.is_copy(&t))
+                                .unwrap_or(true)
+                    });
+                    let view_overlap = self
+                        .classify_borrow_source(arg)
+                        .iter()
+                        .any(|(bp, _)| !matches!(rc.place.overlap(bp), PlaceOverlap::Disjoint));
+                    if direct_overlap || view_overlap {
+                        let name = &rc.place.root;
+                        self.diags.push(RawDiag {
+                            code: "E0381",
+                            message: format!(
+                                "cannot pass `{name}` by borrow while it is the call's receiver"
+                            ),
+                            primary: arg.span,
+                            suggestion: Some((
+                                rc.span.merge(arg.span),
+                                String::new(),
+                                format!(
+                                    "the receiver holds `{name}` for the duration of the call; \
+                                     split into two statements."
                                 ),
-                                primary: arg.span,
-                                suggestion: Some((
-                                    rc.span.merge(arg.span),
-                                    String::new(),
-                                    format!(
-                                        "the receiver holds `{name}` for the duration of the call;                                          split into two statements."
-                                    ),
-                                )),
-                                label: Some((rc.span, format!("`{name}` is the receiver here"))),
-                            });
-                        }
+                            )),
+                            label: Some((rc.span, format!("`{name}` is the receiver here"))),
+                        });
                     }
                 }
             }
@@ -9736,6 +10979,7 @@ impl Analyzer<'_> {
             let is_excl = match state.get(borrowed_place) {
                 Some(PlaceState::BorrowedExclusive(_)) => true,
                 Some(PlaceState::BorrowedShared(_)) => false,
+                Some(PlaceState::MaybePartial) => true,
                 _ => continue,
             };
             if let Some((borrower, span)) = borrowers.iter().next() {
@@ -9822,35 +11066,20 @@ impl Analyzer<'_> {
         method_name: &str,
         state: &BTreeMap<Place, PlaceState>,
     ) {
-        let ExprKind::Ident(recv_name) = &receiver.kind else {
+        let Some(place) = place_from_expr(receiver) else {
             return;
         };
-        let Some(bt) = self.binding_type(recv_name) else {
-            return;
-        };
-        // Path or generic instantiation (`Vec[i32]`) — a method call on a
-        // shared-borrowed generic receiver (`v.append(..)` while a slice view
-        // of `v` is live) is the same iterator-invalidation conflict as on a
-        // non-generic one. Before this it returned early on `Generic` and the
-        // mutation slipped past (a UAF: append can realloc the buffer the live
-        // slice points into).
-        let Some(type_name) = Self::type_name_of(&bt.kind) else {
+        let Some(type_name) = self.place_type_name(receiver) else {
             return;
         };
         let Some(entry) = self.sigs.method_entry(&type_name, method_name) else {
             return;
         };
-        // A `this` (read-only) method does NOT conflict with a *shared* borrow —
-        // both are shared reads. Only a `ref this` / `take this` method needs
-        // exclusive/consuming access, which is what actually invalidates a live
-        // slice view (`v.append(..)` reallocates the buffer). Gating on the
-        // receiver's claim keeps the real iterator-invalidation catch while not
-        // rejecting a benign read (`v.count()`) taken alongside a view.
+        let recv_name = &place.root;
         let receiver_mutates = matches!(
             entry.receiver_claim,
             Some(ClaimKind::Exclusive) | Some(ClaimKind::Move)
         );
-        let place = Place::root(recv_name);
         let Some((_borrowed_place, borrower, borrow_span, is_excl)) =
             self.find_overlapping_borrow(&place, state)
         else {
@@ -10789,6 +12018,8 @@ fn caller() {
             codes.iter().any(|c| c == "E0370"),
             "inferred binding type must enable E0370; got {codes:?}"
         );
+        // `make: fn() -> B` has a declared return type (`B`), so `let y = make()`
+        // resolves to `B` and now catches the real E0370 too.
         let src = "\
 struct B { x: i32 }
 impl B { fn drop(ref this) { return; } }
@@ -10796,6 +12027,22 @@ fn drain(take b: B, n: i32) { return; }
 fn peek(b: B) -> i32 { return b.x; }
 fn caller(make: fn() -> B) {
   let y = make();
+  drain(y, peek(y));
+  return;
+}";
+        let codes = check_src(src);
+        assert!(
+            codes.iter().any(|c| c == "E0370"),
+            "fn-ptr return type inference must enable E0370; got {codes:?}"
+        );
+        // Genuinely unresolvable initializer (undeclared callee): E0370 stays silent.
+        let src = "\
+struct B { x: i32 }
+impl B { fn drop(ref this) { return; } }
+fn drain(take b: B, n: i32) { return; }
+fn peek(b: B) -> i32 { return b.x; }
+fn caller() {
+  let y = undeclared_factory();
   drain(y, peek(y));
   return;
 }";
@@ -13241,11 +14488,10 @@ fn drain(take b: B) -> B { return b; }";
         a.projections.push(Projection::AnyIndex);
         let mut b = Place::root("arr");
         b.projections.push(Projection::Index(3));
-        // The current rule treats these as Disjoint because the
-        // projection lists differ. A precision improvement (treat
-        // AnyIndex as overlapping with every Index) is recorded in
-        // design note §9; not Phase-6 territory.
-        assert_eq!(a.overlap(&b), PlaceOverlap::Disjoint);
+        // `arr[*]` (non-constant index) may alias any constant index `arr[3]`,
+        // so `overlap` treats them as overlapping (`Same`) to prevent aliasing
+        // exclusive borrows (`swap(arr[0], arr[i])`).
+        assert_eq!(a.overlap(&b), PlaceOverlap::Same);
     }
 
     #[test]
@@ -15580,5 +16826,335 @@ fn mk_m() -> M[str] { return M[str] { _ctrl: { 0 as *u8 } }; }
             codes.iter().any(|c| c == "E0381"),
             "expected E0381 when mutating whole struct while field view `s` is live, got {codes:?}"
         );
+    }
+
+    // ---- Memory-model audit regression suite ---------------------------------
+
+    const AUDIT_PRE: &str = "\
+struct Buf { n: i32 }
+impl Buf {
+    fn drop(ref this) { return; }
+    fn view(this) -> str { return \"hi\"; }
+    fn mutate(ref this) { this.n = this.n + 1; }
+    fn push(ref this, s: str) { this.n = this.n + 1; }
+}
+impl str { fn narrow(this) -> str { return this; } }
+fn mk_buf() -> Buf { return Buf { n: 1 }; }
+fn eat(take b: Buf) -> i32 { return b.n; }
+fn use_str(s: str) -> i32 { return 0; }
+";
+
+    #[test]
+    fn audit_branch_release_does_not_wipe_other_branch_borrow() {
+        let src = format!(
+            "{AUDIT_PRE}
+fn f(cond: bool) -> i32 {{
+    var t: Buf = mk_buf();
+    var v: str = t.view();
+    if cond {{ v = \"\"; }}
+    t.mutate();
+    return use_str(v);
+}}"
+        );
+        let codes = check_src(&src);
+        assert!(codes.iter().any(|c| c == "E0381"), "got {codes:?}");
+    }
+
+    #[test]
+    fn audit_subplace_borrow_in_inner_block_does_not_release_outer_borrow() {
+        let src = format!(
+            "{AUDIT_PRE}
+struct Pair {{ a: Buf, s: str }}
+fn f() -> i32 {{
+    var t: Buf = mk_buf();
+    let p: Pair = Pair {{ a: mk_buf(), s: t.view() }};
+    {{
+        let w: str = p.a.view();
+        let _ = use_str(w);
+    }}
+    t.mutate();
+    return use_str(p.s);
+}}"
+        );
+        let codes = check_src(&src);
+        assert!(codes.iter().any(|c| c == "E0381"), "got {codes:?}");
+    }
+
+    #[test]
+    fn audit_loop_backedge_catches_cross_iteration_mutation_under_view() {
+        let src = format!(
+            "{AUDIT_PRE}
+fn f() -> i32 {{
+    var t: Buf = mk_buf();
+    var v: str = \"\";
+    var i: i32 = 0;
+    while i < 2 {{
+        if i == 1 {{ t.mutate(); }}
+        if i == 0 {{ v = t.view(); }}
+        i = i + 1;
+    }}
+    return use_str(v);
+}}"
+        );
+        let codes = check_src(&src);
+        assert!(codes.iter().any(|c| c == "E0381"), "got {codes:?}");
+    }
+
+    #[test]
+    fn audit_shadowing_owner_in_inner_block_still_fires_e0514() {
+        let src = format!(
+            "{AUDIT_PRE}
+fn f() -> i32 {{
+    let x: Buf = mk_buf();
+    var v: str = \"\";
+    {{
+        let x: Buf = mk_buf();
+        v = x.view();
+    }}
+    return use_str(v);
+}}"
+        );
+        let codes = check_src(&src);
+        assert!(codes.iter().any(|c| c == "E0514"), "got {codes:?}");
+    }
+
+    #[test]
+    fn audit_tail_cond_releases_does_not_drop_outer_borrower() {
+        let src = format!(
+            "{AUDIT_PRE}
+fn nonempty(s: str) -> bool {{ return true; }}
+fn f() -> i32 {{
+    var t: Buf = mk_buf();
+    let v: str = t.view();
+    let _x: i32 = {{
+        if nonempty(v) {{
+            t.mutate();
+            1
+        }} else {{
+            0
+        }}
+    }};
+    return use_str(v);
+}}"
+        );
+        let codes = check_src(&src);
+        assert!(codes.iter().any(|c| c == "E0381"), "got {codes:?}");
+    }
+
+    #[test]
+    fn audit_view_copy_chain_and_transitive_nll_stay_pinned() {
+        for body in [
+            "var v2: str = \"\"; { let t: Buf = mk_buf(); let v1: str = t.view(); v2 = v1; } return use_str(v2);",
+            "let t: Buf = mk_buf(); let s: str = t.view().narrow(); let _ = eat(t); return use_str(s);",
+            "let t: Buf = mk_buf(); let v: str = t.view(); let s: str = v.narrow(); let _ = eat(t); return use_str(s);",
+        ] {
+            let src = format!("{AUDIT_PRE}\nfn f() -> i32 {{ {body} }}");
+            let codes = check_src(&src);
+            assert!(
+                codes.iter().any(|c| c == "E0372" || c == "E0514"),
+                "expected E0372/E0514 for `{body}`, got {codes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_call_site_assoc_projected_self_append_and_agg_order() {
+        let src = format!(
+            "{AUDIT_PRE}
+struct Holder {{ buf: Buf }}
+fn f1() -> i32 {{
+    var h: Holder = Holder {{ buf: mk_buf() }};
+    let v: str = h.buf.view();
+    h.buf.mutate();
+    return use_str(v);
+}}
+fn f2() -> i32 {{
+    var t: Buf = mk_buf();
+    t.push(t.view());
+    return 0;
+}}
+struct Pair {{ a: str, b: i32 }}
+fn f3() -> i32 {{
+    let t: Buf = mk_buf();
+    let p: Pair = Pair {{ a: t.view(), b: eat(t) }};
+    return use_str(p.a);
+}}"
+        );
+        let codes = check_src(&src);
+        assert!(codes.iter().filter(|c| *c == "E0381").count() >= 2, "got {codes:?}");
+        assert!(codes.iter().any(|c| c == "E0372"), "got {codes:?}");
+    }
+
+    #[test]
+    fn audit_view_escapes_keeps_block_field_destructure_match_defer_tuple_raw_index() {
+        let cases = [
+            "struct Bag { s: str } impl Bag { fn set(ref this, v: str) { this.s = v; } }
+             fn f(ref out: Bag) { let t: Buf = mk_buf(); out.set(t.view()); }",
+            "fn f() -> str { return { let t: Buf = mk_buf(); t.view() }; }",
+            "struct Holder { s: str }
+             fn f() -> Holder { var h: Holder = Holder { s: \"\" }; let t: Buf = mk_buf(); h.s = t.view(); return h; }",
+            "struct Holder { s: str }
+             fn f() -> str { let t: Buf = mk_buf(); let Holder { s } = Holder { s: t.view() }; return s; }",
+            "static G: str = \"\";
+             fn f() { var s: str = \"\"; defer { G = s; }; let t: Buf = mk_buf(); s = t.view(); }",
+            "struct Wrap { p: (str, i32) }
+             fn f() -> Wrap { let t: Buf = mk_buf(); let w: Wrap = Wrap { p: (t.view(), 1) }; return w; }",
+            "struct Sink { key: str }
+             fn f(p: *Sink, v: str) { p[0].key = v; }",
+        ];
+        for c in cases {
+            let src = format!("{AUDIT_PRE}\n{c}");
+            let codes = check_src(&src);
+            assert!(
+                codes.iter().any(|d| d == "E0513" || d == "E0516"),
+                "expected E0513/E0516 for `{c}`, got {codes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_false_positives_stay_clean() {
+        // 1. Projection assign extends instead of leaking prior live_borrows.
+        let s1 = format!(
+            "{AUDIT_PRE}
+struct Pair {{ a: str, b: str }}
+fn f() -> i32 {{
+    var t1: Buf = mk_buf();
+    var t2: Buf = mk_buf();
+    {{
+        var p: Pair = Pair {{ a: t1.view(), b: \"\" }};
+        p.b = t2.view();
+        let _ = use_str(p.a);
+        let _ = use_str(p.b);
+    }}
+    t1.mutate();
+    return 0;
+}}"
+        );
+        assert!(check_src(&s1).is_empty(), "s1 got {:?}", check_src(&s1));
+
+        // 2. Match pattern binding inside nested block does not spuriously E0514.
+        let s2 = format!(
+            "{AUDIT_PRE}
+enum Wrap {{ V(Buf), Empty }}
+fn f(cond: bool) -> i32 {{
+    let w: Wrap = Wrap::V(mk_buf());
+    match w {{
+        Wrap::V(t) => {{
+            var v: str = \"\";
+            if cond {{ v = t.view(); }}
+            return use_str(v);
+        }}
+        Wrap::Empty => {{ return 0; }}
+    }}
+}}"
+        );
+        assert!(check_src(&s2).is_empty(), "s2 got {:?}", check_src(&s2));
+
+        // 3. Copy struct containing Copy generic does not falsely fire E0370.
+        let s3 = "\
+struct Pair[A, B] { a: A, b: B }
+struct Outer { p: Pair[i32, bool] }
+fn g(take x: Outer, y: Outer) {}
+fn f() {
+    let o: Outer = Outer { p: Pair[i32, bool] { a: 1, b: true } };
+    g(o, o);
+}";
+        assert!(check_src(s3).is_empty(), "s3 got {:?}", check_src(s3));
+
+        // 4. Generic struct with #[keeps(this)] accepting borrowed non-Copy param does not falsely E0515.
+        let s4 = format!(
+            "{AUDIT_PRE}
+struct Holder[T] {{ view: str, tag: T }}
+impl Holder[T] {{
+    #[keeps(this)]
+    fn set_from_buf(ref this, t: Buf) {{ this.view = t.view(); }}
+}}"
+        );
+        assert!(check_src(&s4).is_empty(), "s4 got {:?}", check_src(&s4));
+    }
+
+    #[test]
+    fn audit_v5_capture_taint_nested_receiver_detach_alias_and_header_sites() {
+        // 1. Direct bound-method-ref stored into a non-scalar local then returned -> E0365.
+        let s1 = "\
+struct Node { tag: i32 }
+struct Ctrl { n: i32 }
+impl Ctrl { fn on_click(ref this) {} }
+impl Node { fn on_click(take this, cb: fn()) -> Node { return this; } }
+fn button() -> Node { return Node { tag: 1 }; }
+fn bad() -> Node {
+    var c: Ctrl = Ctrl { n: 0 };
+    let b: Node = button().on_click(c.on_click);
+    return b;
+}";
+        assert!(check_src(s1).iter().any(|c| c == "E0365"), "s1 got {:?}", check_src(s1));
+
+        // 2. Scalar result from bound-method-ref call stays clean (no false E0365).
+        let s2 = "\
+struct Ctrl { n: i32 }
+impl Ctrl { fn on_click(ref this) {} }
+fn take_handler(cb: fn()) -> i32 { return 1; }
+fn ok() -> i32 {
+    var c: Ctrl = Ctrl { n: 0 };
+    let n: i32 = take_handler(c.on_click);
+    return n;
+}";
+        assert!(check_src(s2).is_empty(), "s2 got {:?}", check_src(s2));
+
+        // 3. Transitive capture through nested `this.child.build()` -> E0365.
+        let s3 = "\
+struct Node { tag: i32 }
+struct Child { n: i32 }
+struct Parent { child: Child }
+fn wire(cb: fn()) -> Node { return Node { tag: 1 }; }
+impl Child {
+    fn on_click(ref this) {}
+    fn build(ref this) -> Node { return wire(this.on_click); }
+}
+impl Parent {
+    fn build(ref this) -> Node { return this.child.build(); }
+}
+fn bad() -> Node {
+    var p: Parent = Parent { child: Child { n: 0 } };
+    return p.build();
+}";
+        assert!(check_src(s3).iter().any(|c| c == "E0365"), "s3 got {:?}", check_src(s3));
+
+        // 4. Detach flow survives local alias (`let g = f; #reactor_spawn_local(g);`) -> E0513.
+        let s4 = format!(
+            "{AUDIT_PRE}
+struct Future[T] {{ h: *u8 }}
+async fn use_buf(b: Buf) -> i32 {{ return 1; }}
+fn spawn_alias(take f: Future[i32]) {{
+    let g: Future[i32] = f;
+    #reactor_spawn_local(g);
+}}
+fn bad() {{
+    let b: Buf = mk_buf();
+    spawn_alias(use_buf(b));
+}}"
+        );
+        assert!(check_src(&s4).iter().any(|c| c == "E0513"), "s4 got {:?}", check_src(&s4));
+
+        // 5. `computed_flow_sites` keeps both detach wrappers and methods returning a view of a borrowed non-Copy param.
+        let s5 = "\
+struct Doc { s: str }
+impl Doc {
+    fn drop(ref this) {}
+    fn view(this) -> str { return this.s; }
+}
+struct Future[T] { h: *u8 }
+fn spawn_wrap(take f: Future[i32]) {
+    let g: Future[i32] = f;
+    #reactor_spawn_local(g);
+}
+struct Picker { tag: i32 }
+impl Picker {
+    fn pick_doc(this, d: Doc) -> str { return d.view(); }
+}";
+        let prog = parse(tokenize(s5).expect("lex")).expect("parse");
+        let sites = computed_flow_sites(&prog);
+        assert_eq!(sites.len(), 2, "expected 2 header-preserved flow sites, got {:?}", sites);
     }
 }

@@ -1286,6 +1286,11 @@ fn check_with_files_inner(
         current_file: None,
         files,
         loop_depth: 0,
+        defer_depth: 0,
+        scope_defers: Vec::new(),
+        loop_defer_depth: Vec::new(),
+        loop_continue_moved: Vec::new(),
+        loop_break_moved: Vec::new(),
         instantiation_size_reported: false,
         extern_fns: std::collections::HashSet::new(),
         type_params_stack: Vec::new(),
@@ -1918,6 +1923,23 @@ struct SemaCx<'a> {
     /// Incremented entering `while` / `for` / `loop` bodies; decremented
     /// on exit. `break` / `continue` require `> 0` (E0353).
     loop_depth: u32,
+    /// Number of enclosing `defer` expressions currently being checked.
+    /// Control-flow jumps (`return`, `break`, `continue`, `yield`) are
+    /// rejected inside `defer` so scope-exit teardown cannot recurse or hijack
+    /// control flow.
+    defer_depth: u32,
+    /// Stack of `defer` expressions registered in each active block scope.
+    /// Re-checked LIFO at scope exit / `return` / `break` / `continue` so
+    /// use-after-move of bindings consumed after `defer` is caught (E0335).
+    scope_defers: Vec<Vec<Expr>>,
+    /// Depth of `scope_defers` when entering each loop, for `break`/`continue`.
+    loop_defer_depth: Vec<usize>,
+    /// Snapshots of `moved` state captured at every `continue` inside each
+    /// loop, merged into the loop back-edge in `check_loop_body`.
+    loop_continue_moved: Vec<Vec<Vec<Vec<(String, bool)>>>>,
+    /// Snapshots of `moved` state captured at every `break` inside each loop,
+    /// unioned into the post-loop state.
+    loop_break_moved: Vec<Vec<Vec<Vec<(String, bool)>>>>,
     /// Set once the mangled-name ceiling ([`MAX_MANGLED_TYPE_NAME`]) has been
     /// reported. A self-growing generic trips the cap on every step of the
     /// chain; without this the user would get thousands of copies of the same
@@ -4521,6 +4543,25 @@ impl SemaCx<'_> {
                         return Some(format!("{name}.{found}"));
                     }
                 }
+                Ty::Enum(eid) => {
+                    for v in &self.enums[eid.0 as usize].variants {
+                        for pty in &v.payload {
+                            let mut p = pty;
+                            while let Ty::Array(inner, _) = p {
+                                p = inner;
+                            }
+                            match p {
+                                Ty::RawPtr(_) => return Some(name.clone()),
+                                Ty::Struct(inner) => {
+                                    if let Some(found) = self.first_raw_ptr_field(*inner, seen) {
+                                        return Some(format!("{name}.{found}"));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -4758,6 +4799,9 @@ impl SemaCx<'_> {
         match ty {
             Ty::RawPtr(_) => true,
             Ty::Array(elem, _) => self.marker_blocked(elem, marker, visited),
+            // A shared slice `T[]` allows cross-thread access to elements of
+            // type `T`, so it is `Send`/`Sync` only when `T: Sync`.
+            Ty::Slice(elem) => self.marker_blocked(elem, "Sync", visited),
             Ty::Struct(id) => {
                 let ident = self.nominal_identity(ty);
                 if let Some(bounds) = self
@@ -5181,20 +5225,10 @@ impl SemaCx<'_> {
                 self.interface_impls
                     .contains(&(bound.to_string(), name.clone()))
             }
-            // issue-11 item 6: no `(interface, enum)` pair can reach
-            // `interface_impls` — `validate_interface_impls` resolves the
-            // target through `struct_by_name` and rejects anything else with
-            // E0325 before the sole insert. An enum answering a bound would
-            // mean that changed; a `false` here would then be a silent wrong
-            // answer, so it says so instead.
             Ty::Enum(id) => {
-                let name = self.enums[id.0 as usize].name.clone();
-                debug_assert!(
-                    !self.interface_impls.contains(&(bound.to_string(), name)),
-                    "an enum registered an interface impl — `satisfies_bound`'s \
-                     enum arm was unreachable by construction"
-                );
-                false
+                let name = &self.enums[id.0 as usize].name;
+                self.interface_impls
+                    .contains(&(bound.to_string(), name.clone()))
             }
             _ => false,
         }
@@ -6559,34 +6593,43 @@ impl SemaCx<'_> {
                 });
                 continue;
             };
-            // Resolve the target type. Interface-for-target must be a
-            // known struct (Phase 7 first cut — interface-for-enum or
-            // interface-for-builtin lands later).
-            let Some(&target_id) = self.struct_by_name.get(&b.target.name) else {
-                diags.push(Diag {
-                    code: "E0325",
-                    // issue-11 item 6: type-first, like the source. This read
-                    // `impl {iface}: {target}`, so `impl E: Sized2` was quoted
-                    // back as `impl Sized2: E` — a spelling the language does
-                    // not have.
-                    msg: format!(
-                        "`impl {}: {}` — `{}` is not a known struct",
-                        b.target.name, iface_name.name, b.target.name
-                    ),
-                    span: b.target.span,
-                    origin_file: item.origin_file.clone(),
-                });
-                continue;
-            };
-            let target_def = &self.structs[target_id.0 as usize];
+            // Resolve the target type: interface impls work on both structs
+            // and concrete enums (enabling `impl MyEnum: codec::Encode {}`
+            // as well as manual `impl Value: codec::Encode { ... }`).
+            let (target_ty, target_file, target_methods) =
+                if let Some(&target_id) = self.struct_by_name.get(&b.target.name) {
+                    let sdef = &self.structs[target_id.0 as usize];
+                    (
+                        Ty::Struct(target_id),
+                        sdef.origin_file.clone(),
+                        &sdef.methods,
+                    )
+                } else if let Some(&target_id) = self.enum_by_name.get(&b.target.name) {
+                    let edef = &self.enums[target_id.0 as usize];
+                    (
+                        Ty::Enum(target_id),
+                        edef.origin_file.clone(),
+                        &edef.methods,
+                    )
+                } else {
+                    diags.push(Diag {
+                        code: "E0325",
+                        msg: format!(
+                            "`impl {}: {}` — `{}` is not a known struct or enum",
+                            b.target.name, iface_name.name, b.target.name
+                        ),
+                        span: b.target.span,
+                        origin_file: item.origin_file.clone(),
+                    });
+                    continue;
+                };
             // E0507 — orphan rule: the impl's origin_file must match
             // either the interface's or the target's origin_file. In
             // single-file mode every item has `None` for origin_file,
             // which trivially satisfies the rule (None == None).
             let impl_file = &item.origin_file;
             let iface_file = &iface.origin_file;
-            let target_file = &target_def.origin_file;
-            if impl_file != iface_file && impl_file != target_file {
+            if impl_file != iface_file && impl_file != &target_file {
                 diags.push(Diag {
                     code: "E0507",
                     msg: format!(
@@ -6615,9 +6658,8 @@ impl SemaCx<'_> {
             // Walk every declared interface method; verify the target
             // has a matching impl with the right signature (after
             // substituting Self -> target).
-            let target_ty = Ty::Struct(target_id);
             for (mname, iface_sig) in &iface.methods {
-                let Some(impl_sig) = target_def.methods.get(mname) else {
+                let Some(impl_sig) = target_methods.get(mname) else {
                     // E0503 — missing method.
                     let span = b
                         .methods.first()
@@ -9171,6 +9213,7 @@ impl SemaCx<'_> {
         self.current_fn_no_block = no_block;
         // Push the body scope.
         self.scopes.push(HashMap::new());
+        self.scope_defers.push(Vec::new());
         for s in &body.stmts {
             self.check_stmt(s);
         }
@@ -9257,6 +9300,10 @@ impl SemaCx<'_> {
                 body_span,
             );
         }
+        if !body_returns_or_diverges(body) {
+            self.check_top_scope_defers();
+        }
+        self.scope_defers.pop();
         self.scopes.pop();
         self.current_fn_no_alloc = false;
         self.current_fn_no_block = false;
@@ -9321,7 +9368,9 @@ impl SemaCx<'_> {
                     }
                     // The destructure consumes the WHOLE value (not a partial
                     // field move) — so it is sound where a bare field move is
-                    // E0509-rejected. Mark the source moved.
+                    // E0509-rejected, EXCEPT when `init` itself is a borrowed
+                    // place, a field of a Drop struct, or a raw deref.
+                    self.reject_partial_move_of_drop(init, &init_ty);
                     self.mark_moved_through_wrappers(init, &init_ty);
                     let struct_fields = self.structs[sid.0 as usize].fields.clone();
                     // Bind each named field; reject unknown names + same-scope clashes.
@@ -9489,6 +9538,17 @@ impl SemaCx<'_> {
                 );
             }
             StmtKind::Return(value) => {
+                if self.defer_depth > 0 {
+                    self.err(
+                        "E0353",
+                        "`return` is not allowed inside `defer`".to_string(),
+                        s.span,
+                    );
+                    if let Some(e) = value {
+                        let _ = self.check_expr(e, None);
+                    }
+                    return;
+                }
                 let ret = self.current_return.clone();
                 match (value, &ret) {
                     // TEXT.R1c: `return "literal";` from a `Text`-returning fn
@@ -9522,6 +9582,7 @@ impl SemaCx<'_> {
                         );
                     }
                 }
+                self.check_scope_defers_from(0);
             }
             StmtKind::While {
                 cond,
@@ -9567,11 +9628,19 @@ impl SemaCx<'_> {
                 }
             }
             StmtKind::Defer(e) => {
-                // The deferred expression's value is discarded; sema just
-                // type-checks it like any expression statement. Codegen
-                // re-emits the expression at scope exit (lexical, not
-                // runtime-stack — see `docs/compiler/design/phase3-drop.md` §4.4).
+                // Type-check `e` at declaration time (catching type errors and
+                // forbidding `return`/`break`/`continue`/`yield` inside `defer`),
+                // then restore move state because `defer` executes at scope exit
+                // (LIFO), not here. Move-state is re-checked at scope exit /
+                // `return` / `break` / `continue` via `scope_defers`.
+                let moved_before = self.snapshot_moved();
+                self.defer_depth += 1;
                 let _ = self.check_expr(e, None);
+                self.defer_depth -= 1;
+                self.restore_moved(&moved_before);
+                if let Some(frame) = self.scope_defers.last_mut() {
+                    frame.push(e.clone());
+                }
             }
             // The lowering pass (`crate::lower`) replaces every `IfLet` /
             // `GuardLet` / `WhileLet` with an equivalent `match`-using
@@ -9585,13 +9654,31 @@ impl SemaCx<'_> {
             // a loop body. E0353 fires when they appear at function-body
             // level or in a non-loop nested scope.
             StmtKind::Break | StmtKind::Continue => {
-                if self.loop_depth == 0 {
-                    let kw = if matches!(s.kind, StmtKind::Break) {
-                        "break"
-                    } else {
-                        "continue"
-                    };
+                let kw = if matches!(s.kind, StmtKind::Break) {
+                    "break"
+                } else {
+                    "continue"
+                };
+                if self.defer_depth > 0 {
+                    self.err(
+                        "E0353",
+                        format!("`{kw}` is not allowed inside `defer`"),
+                        s.span,
+                    );
+                } else if self.loop_depth == 0 {
                     self.err("E0353", format!("`{kw}` used outside of a loop"), s.span);
+                } else {
+                    if let Some(&d) = self.loop_defer_depth.last() {
+                        self.check_scope_defers_from(d);
+                    }
+                    let snap = self.snapshot_moved();
+                    if matches!(s.kind, StmtKind::Break) {
+                        if let Some(v) = self.loop_break_moved.last_mut() {
+                            v.push(snap);
+                        }
+                    } else if let Some(v) = self.loop_continue_moved.last_mut() {
+                        v.push(snap);
+                    }
                 }
             }
             // Phase 5 slice 5ATTR.3: `assert EXPR;` — expression must be
@@ -9752,6 +9839,28 @@ impl SemaCx<'_> {
                         return;
                     }
                 };
+                // `for x in it` destroys `it`'s coroutine frame on exit, so it
+                // consumes `it` — reusing `it` afterward would resume/destroy a
+                // freed coroutine frame (UAF / double-free).
+                let mut iter_inner = iter;
+                while let ExprKind::Block(b) = &iter_inner.kind {
+                    if b.stmts.is_empty() {
+                        if let Some(t) = &b.tail {
+                            iter_inner = t;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if let ExprKind::Ident(name) = &iter_inner.kind {
+                    for scope in self.scopes.iter_mut().rev() {
+                        if let Some(info) = scope.get_mut(name) {
+                            info.moved = true;
+                            info.moved_at = Some(iter_inner.span);
+                            break;
+                        }
+                    }
+                }
                 self.scopes.push(HashMap::new());
                 self.scopes.last_mut().unwrap().insert(
                     var.name.clone(),
@@ -9781,10 +9890,16 @@ impl SemaCx<'_> {
                 if let Some(cond) = cond {
                     let _ = self.check_cond(cond);
                 }
+                // `init` executes once before the loop (not per iteration), so
+                // push an empty per-iteration frame for `check_loop_body` so
+                // bindings declared in `init` are NOT exempt from cross-iteration
+                // move checks.
+                self.scopes.push(HashMap::new());
+                self.check_loop_body(body);
+                self.scopes.pop();
                 for u in update {
                     let _ = self.check_expr(u, None);
                 }
-                self.check_loop_body(body);
                 self.scopes.pop();
             }
         }
@@ -9806,8 +9921,19 @@ impl SemaCx<'_> {
     fn check_loop_body(&mut self, b: &Block) {
         let saved = self.scopes.clone();
         let mark = self.sink.len();
+        self.loop_defer_depth.push(self.scope_defers.len());
+        self.loop_continue_moved.push(Vec::new());
+        self.loop_break_moved.push(Vec::new());
         self.check_block_as_stmt(b); // silent pre-pass
+        let pre_continues = self.loop_continue_moved.pop().unwrap_or_default();
+        let _ = self.loop_break_moved.pop();
+        self.loop_defer_depth.pop();
         self.sink.truncate(mark);
+        // Any outer binding moved on fall-through OR on any `continue` path is
+        // already moved on the next iteration.
+        for snap in &pre_continues {
+            self.union_moved(snap);
+        }
         let mut looped: Vec<String> = Vec::new();
         let n = self.scopes.len();
         for (i, (now, before)) in self.scopes.iter().zip(saved.iter()).enumerate() {
@@ -9824,7 +9950,17 @@ impl SemaCx<'_> {
         for name in &looped {
             self.set_moved_by_name(name);
         }
+        self.loop_defer_depth.push(self.scope_defers.len());
+        self.loop_continue_moved.push(Vec::new());
+        self.loop_break_moved.push(Vec::new());
         self.check_block_as_stmt(b); // real pass (emits diagnostics)
+        let _ = self.loop_continue_moved.pop();
+        let breaks = self.loop_break_moved.pop().unwrap_or_default();
+        self.loop_defer_depth.pop();
+        // Moves performed before `break` remain moved after the loop exits.
+        for snap in &breaks {
+            self.union_moved(snap);
+        }
     }
 
     fn set_moved_by_name(&mut self, name: &str) {
@@ -9836,15 +9972,72 @@ impl SemaCx<'_> {
         }
     }
 
+    /// Re-check `defer` expressions from the top-most scope frame in LIFO
+    /// order so use-after-move of bindings consumed after `defer` is caught.
+    fn check_top_scope_defers(&mut self) {
+        let Some(defers) = self.scope_defers.last().cloned() else {
+            return;
+        };
+        self.check_defer_exprs_lifo(&defers);
+    }
+
+    /// Re-check `defer` expressions across all live scope frames down to
+    /// `min_depth` (0 for `return`, `loop_defer_depth` for `break`/`continue`).
+    fn check_scope_defers_from(&mut self, min_depth: usize) {
+        if self.scope_defers.len() <= min_depth {
+            return;
+        }
+        let frames: Vec<Vec<Expr>> = self.scope_defers[min_depth..].iter().rev().cloned().collect();
+        for frame in &frames {
+            self.check_defer_exprs_lifo(frame);
+        }
+    }
+
+    fn check_defer_exprs_lifo(&mut self, defers: &[Expr]) {
+        if defers.is_empty() {
+            return;
+        }
+        let prev_rec = self.record_value_types;
+        self.record_value_types = false;
+        self.defer_depth += 1;
+        for e in defers.iter().rev() {
+            let mark = self.sink.len();
+            let _ = self.check_expr(e, None);
+            let keep: Vec<crate::diagnostics::Diagnostic> = self.sink.diagnostics()[mark..]
+                .iter()
+                .filter(|d| d.code.0 == "E0335" || d.code.0 == "E0345")
+                .cloned()
+                .collect();
+            self.sink.truncate(mark);
+            for d in keep {
+                let already = self
+                    .sink
+                    .diagnostics()
+                    .iter()
+                    .any(|ex| ex.code == d.code && ex.primary == d.primary);
+                if !already {
+                    self.sink.emit(d);
+                }
+            }
+        }
+        self.defer_depth -= 1;
+        self.record_value_types = prev_rec;
+    }
+
     /// Type-check a block used in statement position (its value is discarded).
     fn check_block_as_stmt(&mut self, b: &Block) {
         self.scopes.push(HashMap::new());
+        self.scope_defers.push(Vec::new());
         for s in &b.stmts {
             self.check_stmt(s);
         }
         if let Some(tail) = &b.tail {
             let _ = self.check_expr(tail, None);
         }
+        if !crate::lower::block_diverges(b) {
+            self.check_top_scope_defers();
+        }
+        self.scope_defers.pop();
         self.scopes.pop();
     }
 
@@ -9990,7 +10183,14 @@ impl SemaCx<'_> {
                     return Ty::Error;
                 }
                 match self.unwrap_future(&inner_ty) {
-                    Some(t) => t,
+                    Some(t) => {
+                        // Awaiting consumes the `Future[T]` (reads its promise
+                        // value out once; a second await would duplicate a
+                        // non-Copy return value and double-free it).
+                        self.reject_partial_move_of_drop(inner, &inner_ty);
+                        self.mark_moved_through_wrappers(inner, &inner_ty);
+                        t
+                    }
                     None => {
                         self.err(
                             "E0902",
@@ -10014,6 +10214,15 @@ impl SemaCx<'_> {
             //   - **E1002**: yielded value type doesn't match the
             //     iterator's element type.
             ExprKind::Yield(inner) => {
+                if self.defer_depth > 0 {
+                    let _ = self.check_expr(inner, None);
+                    self.err(
+                        "E0353",
+                        "`yield` is not allowed inside `defer`".to_string(),
+                        e.span,
+                    );
+                    return Ty::Error;
+                }
                 if !self.current_fn_is_gen {
                     let _ = self.check_expr(inner, None);
                     self.err(
@@ -10035,6 +10244,7 @@ impl SemaCx<'_> {
                 // Yielding a binding declared outside the enclosing loop is
                 // caught by the loop re-check like any other in-loop move.
                 let moved_ty = expected.unwrap_or(inner_ty);
+                self.reject_partial_move_of_drop(inner, &moved_ty);
                 self.mark_moved_through_wrappers(inner, &moved_ty);
                 Ty::Unit
             }
@@ -13513,6 +13723,7 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
         // E0306 fires only at the function-body level, where "value required"
         // is unambiguous.
         self.scopes.push(HashMap::new());
+        self.scope_defers.push(Vec::new());
         for s in &b.stmts {
             self.check_stmt(s);
         }
@@ -13520,6 +13731,10 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
             (Some(t), TailCheck::Now(expected)) => self.check_expr(t, expected),
             (Some(_), TailCheck::Deferred) | (None, _) => Ty::Unit,
         };
+        if !crate::lower::block_diverges(b) {
+            self.check_top_scope_defers();
+        }
+        self.scope_defers.pop();
         self.scopes.pop();
         ty
     }
@@ -14163,6 +14378,12 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
         if name == "__cplus_reactor_yield_now" {
             return Some(self.check_reactor_yield_now(callee, args, type_args, call_span));
         }
+        if name == "__cplus_coro_self" {
+            return Some(self.check_coro_self(callee, args, type_args, call_span));
+        }
+        if name == "__cplus_coro_suspend" {
+            return Some(self.check_coro_suspend(callee, args, type_args, call_span));
+        }
         // Atomic ops `#atomic_<op>_<ty>_<ord>(...)`. All are bare expressions
         // (no `unsafe` wrapper) — they self-flag by syntax while reading/writing
         // through a raw pointer the compiler can't prove valid.
@@ -14697,6 +14918,82 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
                 "E0308",
                 format!(
                     "`__cplus_reactor_yield_now` takes 0 value arguments, got {}",
+                    args.len()
+                ),
+                call_span,
+            );
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+        }
+        Ty::Unit
+    }
+
+    /// Type-check `#coro_self() -> *u8`. Returns the current coroutine frame's
+    /// raw handle (`%.coro.hdl`). Valid only inside an `async fn` body.
+    fn check_coro_self(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        type_args: &[Type],
+        call_span: ByteSpan,
+    ) -> Ty {
+        if !self.current_fn_is_async {
+            self.err(
+                "E0901",
+                "`__cplus_coro_self` is only valid inside an `async fn` body".to_string(),
+                call_span,
+            );
+        }
+        if !type_args.is_empty() {
+            self.err(
+                "E0501",
+                "`__cplus_coro_self` takes 0 type arguments".to_string(),
+                callee.span,
+            );
+        }
+        if !args.is_empty() {
+            self.err(
+                "E0308",
+                format!("`__cplus_coro_self` takes 0 value arguments, got {}", args.len()),
+                call_span,
+            );
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+        }
+        Ty::RawPtr(Box::new(Ty::U8))
+    }
+
+    /// Type-check `#coro_suspend()`. Suspends the current coroutine once
+    /// without enqueueing it; the caller must have arranged resumption (e.g.
+    /// via the reactor's awaiter or notifier table). Valid only inside `async fn`.
+    fn check_coro_suspend(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        type_args: &[Type],
+        call_span: ByteSpan,
+    ) -> Ty {
+        if !self.current_fn_is_async {
+            self.err(
+                "E0901",
+                "`__cplus_coro_suspend` is only valid inside an `async fn` body".to_string(),
+                call_span,
+            );
+        }
+        if !type_args.is_empty() {
+            self.err(
+                "E0501",
+                "`__cplus_coro_suspend` takes 0 type arguments".to_string(),
+                callee.span,
+            );
+        }
+        if !args.is_empty() {
+            self.err(
+                "E0308",
+                format!(
+                    "`__cplus_coro_suspend` takes 0 value arguments, got {}",
                     args.len()
                 ),
                 call_span,
@@ -18807,7 +19104,10 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
 
     fn place_ty_quiet(&self, e: &Expr) -> Option<Ty> {
         match &e.kind {
-            ExprKind::Ident(name) => self.lookup_local(name).map(|i| i.ty.clone()),
+            ExprKind::Ident(name) => self
+                .lookup_local(name)
+                .map(|i| i.ty.clone())
+                .or_else(|| self.statics_table.get(name).map(|s| s.ty.clone())),
             ExprKind::Field { receiver, name } => {
                 let Ty::Struct(id) = self.place_ty_quiet(receiver)? else {
                     return None;
@@ -18820,6 +19120,7 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
             ExprKind::Index { receiver, .. } => match self.place_ty_quiet(receiver)? {
                 Ty::Array(elem, _) => Some(*elem),
                 Ty::Slice(elem) => Some(*elem),
+                Ty::RawPtr(elem) => Some(*elem),
                 _ => None,
             },
             ExprKind::Unary {
@@ -19068,31 +19369,23 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
     fn is_writable_place_quiet(&self, target: &Expr) -> bool {
         match &target.kind {
             ExprKind::Ident(name) => {
-                // A mutable local (`var`), OR a module `static` — every static is
-                // a mutable, writable place (v0.0.24 #9), exactly as
-                // `target_is_writable_place` treats it for `STATIC.field = v` and
-                // as the E0823 bound-ref check treats it for `.on_click(S.method)`.
-                // Without the static case here, a direct `ref this` method call on a
-                // static (`WORKSPACE.build()`) was the one mutation E0328 uniquely
-                // rejected, forcing pointer-laundering — the static-receiver
-                // asymmetry (bugs/2026-07-16-static-receiver-asymmetry-...).
-                matches!(self.lookup_local(name), Some(info) if info.mutable)
-                    || self.statics_table.contains_key(name)
+                // Local bindings shadow module `static`s: an immutable `let x`
+                // shadowing `static x` must NOT inherit the static's writability.
+                if let Some(info) = self.lookup_local(name) {
+                    info.mutable
+                } else {
+                    self.statics_table.contains_key(name)
+                }
             }
             ExprKind::Field { receiver, .. } => self.is_writable_place_quiet(receiver),
             ExprKind::Index { receiver, .. } => {
                 // `p[i]` through a raw pointer is a writable place regardless of
-                // `p`'s binding mutability — the pointed-to memory is mutated,
-                // not the pointer. Mirrors `target_is_writable_place`'s Index
-                // arm (Slice 10.FFI.2). Only a direct `Ident: *T` receiver is
-                // resolvable in this `&self` predicate (no span→type cache);
-                // deeper receivers fall back to the recursive mutability check.
-                if let ExprKind::Ident(name) = &receiver.kind {
-                    if matches!(self.lookup_local(name), Some(info) if matches!(&info.ty, Ty::RawPtr(_))) {
-                        return true;
-                    }
+                // `p`'s binding mutability; a slice `T[]` is always read-only.
+                match self.place_ty_quiet(receiver) {
+                    Some(Ty::RawPtr(_)) => true,
+                    Some(Ty::Slice(_)) => false,
+                    _ => self.is_writable_place_quiet(receiver),
                 }
-                self.is_writable_place_quiet(receiver)
             }
             // `*p` is a writable place: `*` is raw-pointer-only in C+ (a deref of
             // a non-pointer is rejected in `check_expr`) and every raw pointer is
@@ -19778,9 +20071,14 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
                 if let Some(info) = self.statics_table.get(name).cloned() {
                     let value_ty = self.check_expr(value, Some(info.ty.clone()));
                     // The static fast-path short-circuits binding-kind
-                    // resolution only — the operator's legality still applies,
-                    // so `FLAG += true` (bool static) is rejected like a local.
+                    // resolution only — the operator's legality and move
+                    // consumption still apply so `S = b; let b2 = b;` cannot
+                    // duplicate an owned value.
                     self.check_compound_assign_op_type(op, &info.ty, &value_ty, span);
+                    if matches!(op, AssignOp::Assign) {
+                        self.reject_partial_move_of_drop(value, &info.ty);
+                        self.mark_moved_through_wrappers(value, &info.ty);
+                    }
                     return Ty::Unit;
                 }
             }
@@ -21066,7 +21364,14 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
                         Some(prefix) if !prefix.is_empty() => format!("{}.{}", prefix, variant),
                         _ => variant.clone(),
                     };
-                    if self.fns_generic.contains_key(&qualified) {
+                    if let Some(g) = self.fns_generic.get(&qualified).cloned() {
+                        self.check_generic_bounds(
+                            &g.generic_params,
+                            &g.bounds,
+                            &resolved,
+                            span,
+                            &format!("function `{}`", qualified),
+                        );
                         self.assoc_free_fn_dispatches.insert(span, qualified.clone());
                         self.fn_instantiations
                             .insert((qualified.clone(), resolved.clone()));
@@ -21123,6 +21428,15 @@ build each element explicitly with `[expr0, expr1, ...]` instead",
                     .any(|t| ty_contains_param(t, &self.structs, &self.enums) || matches!(t, Ty::Error))
                 {
                     return;
+                }
+                if let Some(g) = self.fns_generic.get(&name).cloned() {
+                    self.check_generic_bounds(
+                        &g.generic_params,
+                        &g.bounds,
+                        &resolved,
+                        span,
+                        &format!("function `{}`", name),
+                    );
                 }
                 if self
                     .fn_instantiations

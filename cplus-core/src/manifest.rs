@@ -368,6 +368,8 @@ pub struct Package {
     pub name: String,
     pub version: String,
     pub edition: String,
+    /// Optional SPDX license expression (`[package] license = "MIT"`).
+    pub license: Option<String>,
     /// `[package] app_id` — the reverse-DNS identity the app ships under on
     /// every platform: `CFBundleIdentifier` on macOS and iOS, the manifest
     /// `package=` on Android. `None` when the manifest does not declare one;
@@ -937,6 +939,11 @@ struct RawManifest {
     /// is recognized today; unknown profile names are ignored.
     #[serde(default)]
     profile: Option<RawProfiles>,
+    /// Optional `[policy]` table consumed by `cpc pm audit` / `check-policy`
+    /// (license allowlist, missing-license gate, remote lockfile gate, conflict gate).
+    #[allow(dead_code)]
+    #[serde(default)]
+    policy: Option<toml::Value>,
     /// Platform-scoped sections: `[<platform>.dependencies]` declares deps
     /// that exist only on that platform (a facet backend, an OS binding).
     /// One field per `crate::target::PLATFORMS` name; `deny_unknown_fields`
@@ -1112,6 +1119,9 @@ struct RawPackage {
     name: Option<String>,
     version: Option<String>,
     edition: Option<String>,
+    /// Optional SPDX license expression (`[package] license = "MIT"`).
+    #[serde(default)]
+    license: Option<String>,
     /// The app entry. Defaults to `src/main.cplus` when that file exists.
     #[serde(default)]
     entry: Option<String>,
@@ -1152,6 +1162,7 @@ pub fn parse(text: &str, manifest_path: &Path) -> Result<Manifest, ManifestError
             found: edition,
         });
     }
+    let license = raw.package.license.take();
     let app_id = raw.package.app_id.take();
     if let Some(id) = &app_id {
         if let Err(reason) = validate_app_id(id) {
@@ -1584,6 +1595,7 @@ pub fn parse(text: &str, manifest_path: &Path) -> Result<Manifest, ManifestError
             name,
             version,
             edition,
+            license,
             app_id,
         },
         entry,

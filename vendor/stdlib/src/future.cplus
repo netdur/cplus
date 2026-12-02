@@ -84,6 +84,11 @@ impl Future[T] {
             // frame's own cancel edges still find the tables intact
             // (bugs/a-destroyed-coroutine-frame-stays-registered-with-the-reactor).
             reactor::unregister_waiter(this._handle);
+            // Multi-await combinators (`select2`, `with_timeout`) and
+            // `TaskSet` also register awaiter/notifier entries naming this
+            // frame; purge them before destroy so no stale pointer survives.
+            reactor::unregister_awaiter_by_awaiter(this._handle);
+            reactor::unregister_notifier(this._handle);
             __cplus_coro_destroy(this._handle);
             this._handle = 0 as *u8;
         }
@@ -111,6 +116,21 @@ impl Future[T] {
     fn wait(take this) -> T {
         return { #block_on::[T](this) };
     }
+
+    // Transfer raw coroutine-frame ownership out of this `Future[T]` without
+    // destroying it. Internal stdlib seam used by `executor::TaskSet` (paired
+    // with `from_raw`); callers must destroy or reconstruct the handle.
+    fn into_raw(take this) -> *u8 {
+        let h: *u8 = this._handle;
+        this._handle = 0 as *u8;
+        return h;
+    }
+}
+
+// Reconstruct an owning `Future[T]` from a raw coroutine handle previously
+// produced by `Future::into_raw`.
+fn from_raw[T](hdl: *u8) -> Future[T] {
+    return Future[T] { _handle: hdl };
 }
 
 // Drive to completion — unless this thread is asked to stop.
@@ -174,15 +194,16 @@ fn wait_or_cancel[T](take f: Future[T]) -> WaitResult[T] {
         // is for a shape neither has foreseen, so it makes progress rather
         // than parking forever.
         let _n: i32 = reactor::drain_pending();
+        if { #coro_done(hdl) } != (0 as i32) {
+            continue;
+        }
+        if reactor::pending_count() > (0 as i32) {
+            continue;
+        }
         if reactor::waiter_count() > (0 as i32) {
             let _p: i32 = reactor::poll_one_event_cancellable();
-        } else if reactor::pending_count() == (0 as i32) {
-            // The drain may have run this very frame to completion (it was
-            // queued as a notified awaiter); a done frame's resume pointer
-            // is null, so re-check before the fallback resume.
-            if { #coro_done(hdl) } == (0 as i32) {
-                { #coro_resume(hdl); }
-            }
+        } else {
+            { #coro_resume(hdl); }
         }
     }
 }
@@ -201,6 +222,149 @@ enum WaitResult[T] {
 enum Poll[T] {
     Ready(T),
     Pending,
+}
+
+// Outcome of `select2[A, B]`: whichever future finished first. The losing
+// future is cancelled and dropped before `select2` returns.
+enum Either[A, B] {
+    First(A),
+    Second(B),
+}
+
+// Outcome of `with_timeout[T]` / `with_timeout_ms[T]`. On `TimedOut`, the
+// task future is cancelled and its live locals are dropped deterministically.
+enum TimeoutResult[T] {
+    Done(T),
+    TimedOut,
+}
+
+// Internal one-shot timer coroutine used by `with_timeout*` without creating
+// a `future -> time -> future` import cycle.
+async fn _delay_ms(milliseconds: u64) {
+    { #reactor_wait_timer(milliseconds); }
+}
+
+// Race two futures of (possibly different) types. Returns as soon as either
+// completes; cancels and drops the losing future before returning.
+//
+// Zero polling: registers the enclosing coroutine as an awaiter on both
+// handles and suspends once; whichever finishes first wakes us directly via
+// `notify_completed`.
+async fn select2[A, B](take first: Future[A], take second: Future[B]) -> Either[A, B] {
+    let h1: *u8 = first.raw_handle();
+    let h2: *u8 = second.raw_handle();
+    let me: *u8 = { #coro_self() };
+    loop {
+        if { #coro_done(h1) } != (0 as i32) {
+            reactor::unregister_awaiter_by_awaiter(me);
+            let p1: *A = { #coro_promise::[A](h1) };
+            let v1: A = { #take::[A](p1) };
+            first.cancel();
+            second.cancel();
+            return Either[A, B]::First(v1);
+        }
+        if { #coro_done(h2) } != (0 as i32) {
+            reactor::unregister_awaiter_by_awaiter(me);
+            let p2: *B = { #coro_promise::[B](h2) };
+            let v2: B = { #take::[B](p2) };
+            first.cancel();
+            second.cancel();
+            return Either[A, B]::Second(v2);
+        }
+        reactor::register_awaiter(h1, me);
+        reactor::register_awaiter(h2, me);
+        { #coro_suspend(); }
+    }
+}
+
+// Drive `task` with a millisecond deadline. Returns `Done(v)` if `task`
+// completes first, or `TimedOut` (after cancelling and dropping `task`) if
+// `milliseconds` elapses first. A task that is already complete wins even
+// when `milliseconds == 0`.
+async fn with_timeout_ms[T](take task: Future[T], milliseconds: u64) -> TimeoutResult[T] {
+    let ht: *u8 = task.raw_handle();
+    if { #coro_done(ht) } != (0 as i32) {
+        let pt: *T = { #coro_promise::[T](ht) };
+        let v: T = { #take::[T](pt) };
+        task.cancel();
+        return TimeoutResult[T]::Done(v);
+    }
+    if milliseconds == (0 as u64) {
+        task.cancel();
+        return TimeoutResult[T]::TimedOut;
+    }
+    let timer: Future[()] = _delay_ms(milliseconds);
+    let htm: *u8 = timer.raw_handle();
+    let me: *u8 = { #coro_self() };
+    loop {
+        if { #coro_done(ht) } != (0 as i32) {
+            reactor::unregister_awaiter_by_awaiter(me);
+            let pt: *T = { #coro_promise::[T](ht) };
+            let v: T = { #take::[T](pt) };
+            task.cancel();
+            timer.cancel();
+            return TimeoutResult[T]::Done(v);
+        }
+        if { #coro_done(htm) } != (0 as i32) {
+            reactor::unregister_awaiter_by_awaiter(me);
+            task.cancel();
+            timer.cancel();
+            return TimeoutResult[T]::TimedOut;
+        }
+        reactor::register_awaiter(ht, me);
+        reactor::register_awaiter(htm, me);
+        { #coro_suspend(); }
+    }
+}
+
+// Convenience wrapper taking seconds (`f64`, matching `executor`'s timeout
+// convention). Non-positive values time out immediately unless `task` is
+// already complete.
+async fn with_timeout[T](take task: Future[T], seconds: f64) -> TimeoutResult[T] {
+    var ms: u64 = 0 as u64;
+    if seconds > 0.0f64 {
+        let raw: i64 = { (seconds * 1000.0f64) as i64 };
+        if raw > (0 as i64) {
+            ms = raw as u64;
+        }
+    }
+    return await with_timeout_ms::[T](task, milliseconds: ms);
+}
+
+// Unit-future twin of `with_timeout_ms`: returns `true` when `task` completed
+// before `milliseconds`, `false` when the deadline elapsed (after cancelling
+// `task`). Separate from `with_timeout_ms[T]` because `TimeoutResult[()]` is
+// not representable in C+ (unit payloads have no storage).
+async fn wait_with_timeout_ms(take task: Future[()], milliseconds: u64) -> bool {
+    let ht: *u8 = task.raw_handle();
+    if { #coro_done(ht) } != (0 as i32) {
+        task.cancel();
+        return true;
+    }
+    if milliseconds == (0 as u64) {
+        task.cancel();
+        return false;
+    }
+    let timer: Future[()] = _delay_ms(milliseconds);
+    let htm: *u8 = timer.raw_handle();
+    let me: *u8 = { #coro_self() };
+    loop {
+        if { #coro_done(ht) } != (0 as i32) {
+            reactor::unregister_awaiter_by_awaiter(me);
+            task.cancel();
+            timer.cancel();
+            return true;
+        }
+        if { #coro_done(htm) } != (0 as i32) {
+            reactor::unregister_awaiter_by_awaiter(me);
+            task.cancel();
+            timer.cancel();
+            return false;
+        }
+        reactor::register_awaiter(ht, me);
+        reactor::register_awaiter(htm, me);
+        { #coro_suspend(); }
+    }
 }
 
 // ───────────────────────────── tests ─────────────────────────────
@@ -336,4 +500,90 @@ fn a_future_dropped_while_parked_on_an_fd_leaves_the_waiter_table() {
     { close(rd); }
     { close(wr); }
     { free(fds); }
+}
+
+struct _DropCounter {
+    opaque _slot: *i32,
+}
+
+impl _DropCounter {
+    fn drop(ref this) {
+        if this._slot.is_not_null() {
+            let cur: i32 = { *this._slot };
+            { *this._slot = cur +% (1 as i32); }
+            this._slot = 0 as *u8 as *i32;
+        }
+    }
+}
+
+async fn _slow_with_drop(ms: u64, counter: *i32, value: i64) -> i64 {
+    let _g: _DropCounter = _DropCounter { _slot: counter };
+    { #reactor_wait_timer(ms); }
+    return value;
+}
+
+async fn _fast_value(ms: u64, value: i32) -> i32 {
+    if ms > (0 as u64) {
+        { #reactor_wait_timer(ms); }
+    }
+    return value;
+}
+
+#[test]
+fn select2_returns_faster_arm_and_cancels_loser_with_drops() {
+    reactor::teardown();
+    var drops: i32 = 0;
+    let res: Either[i32, i64] = select2::[i32, i64](
+        _fast_value(5 as u64, 11),
+        _slow_with_drop(5000 as u64, #addr_of(drops), 99 as i64)
+    ).wait();
+    match res {
+        Either::First(v) => { assert v == 11; }
+        Either::Second(_) => { assert false; }
+    }
+    assert drops == 1;
+    assert reactor::waiter_count() == (0 as i32);
+    assert reactor::awaiter_count() == (0 as i32);
+}
+
+#[test]
+fn select2_handles_second_arm_winning_and_already_ready() {
+    reactor::teardown();
+    var drops: i32 = 0;
+    let res: Either[i64, i32] = select2::[i64, i32](
+        _slow_with_drop(5000 as u64, #addr_of(drops), 77 as i64),
+        _fast_value(0 as u64, 22)
+    ).wait();
+    match res {
+        Either::First(_) => { assert false; }
+        Either::Second(v) => { assert v == 22; }
+    }
+    assert drops == 1;
+    assert reactor::waiter_count() == (0 as i32);
+    assert reactor::awaiter_count() == (0 as i32);
+}
+
+#[test]
+fn with_timeout_ms_returns_done_or_cancels_on_expiry() {
+    reactor::teardown();
+    let fast: TimeoutResult[i32] = with_timeout_ms::[i32](
+        _fast_value(5 as u64, 55), milliseconds: 500 as u64
+    ).wait();
+    match fast {
+        TimeoutResult::Done(v) => { assert v == 55; }
+        TimeoutResult::TimedOut => { assert false; }
+    }
+
+    var drops: i32 = 0;
+    let slow: TimeoutResult[i64] = with_timeout_ms::[i64](
+        _slow_with_drop(5000 as u64, #addr_of(drops), 88 as i64),
+        milliseconds: 15 as u64
+    ).wait();
+    match slow {
+        TimeoutResult::Done(_) => { assert false; }
+        TimeoutResult::TimedOut => {}
+    }
+    assert drops == 1;
+    assert reactor::waiter_count() == (0 as i32);
+    assert reactor::awaiter_count() == (0 as i32);
 }

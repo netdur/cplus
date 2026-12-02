@@ -20,4 +20,5 @@
 // `http.cplus`, the Foundation half's in `transport.cplus`.
 
 import "./http" as http;
+import "./sse" as sse;
 import "./transport" as transport;

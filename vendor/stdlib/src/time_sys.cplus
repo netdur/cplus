@@ -30,3 +30,31 @@ fn now_millis_raw() -> i64 {
     if r != (0 as i32) { return (0 - 1) as i64; }
     return (ts.tv_sec * (1000 as i64)) + (ts.tv_nsec / (1000000 as i64));
 }
+
+// CLOCK_MONOTONIC is 6 on Darwin (macOS / iOS) and 1 on Linux and Android.
+// Checking for Darwin rather than Linux ensures Android uses the Linux value.
+fn _monotonic_clock_id() -> i32 {
+    let p: str = #platform();
+    if p == "macos" || p == "ios" {
+        return 6 as i32;
+    }
+    return 1 as i32;
+}
+
+// Monotonic nanoseconds since an unspecified boot epoch, or a negative value
+// on clock failure. Never steps backwards on NTP or wall-clock adjustments.
+fn monotonic_nanos_raw() -> i64 {
+    var ts: Timespec = Timespec { tv_sec: 0 as i64, tv_nsec: 0 as i64 };
+    let r: i32 = { clock_gettime(_monotonic_clock_id(), #addr_of(ts) as *u8) };
+    if r != (0 as i32) { return (0 - 1) as i64; }
+    return (ts.tv_sec * (1000000000 as i64)) + ts.tv_nsec;
+}
+
+// Monotonic milliseconds since an unspecified boot epoch, or a negative value
+// on clock failure.
+fn monotonic_millis_raw() -> i64 {
+    var ts: Timespec = Timespec { tv_sec: 0 as i64, tv_nsec: 0 as i64 };
+    let r: i32 = { clock_gettime(_monotonic_clock_id(), #addr_of(ts) as *u8) };
+    if r != (0 as i32) { return (0 - 1) as i64; }
+    return (ts.tv_sec * (1000 as i64)) + (ts.tv_nsec / (1000000 as i64));
+}

@@ -1,0 +1,177 @@
+// mcp/llm.cplus — Thin OpenAI-compatible streaming chat client (~120 lines)
+// demonstrating the end-to-end Modern C+ Stack (Tracks 1–3) with zero custom
+// JSON parsing boilerplate and zero polling loops.
+
+import "stdlib/text" as text;
+import "stdlib/vec" as vec;
+import "stdlib/option" as option;
+import "stdlib/result" as result;
+import "stdlib/status" as status;
+import "stdlib/codec" as codec;
+import "stdlib/net" as net;
+import "stdlib/wake" as wake;
+import "stdlib/executor" as executor;
+import "json/json" as json;
+import "http/http" as http;
+import "http/sse" as sse;
+import "http_server/http_server" as http_server;
+
+struct ChatMessage {
+    role: text::Text,
+    content: text::Text,
+}
+impl ChatMessage: codec::Encode {}
+impl ChatMessage: codec::Decode {}
+
+struct ChatRequest {
+    model: text::Text,
+    messages: vec::Vec[ChatMessage],
+    stream: bool,
+}
+impl ChatRequest: codec::Encode {}
+impl ChatRequest: codec::Decode {}
+
+struct DeltaContent {
+    #[default]
+    content: option::Option[text::Text],
+}
+impl DeltaContent: codec::Encode {}
+impl DeltaContent: codec::Decode {}
+
+struct StreamChoice {
+    delta: DeltaContent,
+}
+impl StreamChoice: codec::Encode {}
+impl StreamChoice: codec::Decode {}
+
+struct ChatStreamChunk {
+    choices: vec::Vec[StreamChoice],
+}
+impl ChatStreamChunk: codec::Encode {}
+impl ChatStreamChunk: codec::Decode {}
+
+// Stream an OpenAI-compatible `/v1/chat/completions` SSE endpoint and invoke
+// `on_token(token, ctx)` for every arriving delta token until `[DONE]`.
+async fn stream_chat_completion(
+    take endpoint: text::Text,
+    take api_key: text::Text,
+    req_body: ChatRequest,
+    on_token: fn(str, *u8),
+    ctx: *u8 = 0 as *u8,
+) -> result::Result[text::Text, text::Text] {
+    var req: http::Request = http::Request::new(endpoint.view(), method: http::Method::Post);
+    if !api_key.is_empty() {
+        let auth: text::Text = "Bearer ${api_key}";
+        let _ah: status::Status = req.set_header("Authorization", to: auth.view());
+    }
+    let _sj: status::Status = req.set_json::[ChatRequest](req_body);
+
+    guard let result::Result::Ok(stream) = await http::open_stream(req) else {
+        return result::Result[text::Text, text::Text]::Err(text::from_str("failed to open LLM stream"));
+    };
+    if stream.status() < 200 || stream.status() >= 300 {
+        return result::Result[text::Text, text::Text]::Err(text::from_str("non-2xx LLM response"));
+    }
+
+    var events: sse::SseStream = sse::SseStream::from(stream);
+    var full: text::Text = text::new();
+    loop {
+        guard let result::Result::Ok(opt_ev) = await events.next_event() else {
+            return result::Result[text::Text, text::Text]::Err(text::from_str("SSE read error"));
+        };
+        guard let option::Option::Some(ev) = opt_ev else { break; };
+        let payload: str = ev.data.view();
+        if payload == "[DONE]" { break; }
+        match json::decode_from_str::[ChatStreamChunk](payload) {
+            result::Result::Ok(chunk) => {
+                match chunk.choices.at_ptr(0 as usize) {
+                    option::Option::Some(ch) => {
+                        match (*ch).delta.content {
+                            option::Option::Some(tok) => {
+                                on_token(tok.view(), ctx);
+                                let _a: status::Status = full.append(tok.view());
+                            }
+                            option::Option::None => {}
+                        }
+                    }
+                    option::Option::None => {}
+                }
+            }
+            result::Result::Err(_) => {}
+        }
+    }
+    return result::Result[text::Text, text::Text]::Ok(full);
+}
+
+// ---- Offline Loopback Test ----
+
+async fn _mock_llm_sse(
+    take _req: http_server::ServerRequest,
+    take w0: http_server::SseWriter,
+    _ctx: *u8,
+) -> status::Status {
+    var w: http_server::SseWriter = w0;
+    let _1: status::Status = await w.send_event("", "{\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}");
+    let _2: status::Status = await w.send_event("", "{\"choices\":[{\"delta\":{\"content\":\" C+\"}}]}");
+    let _3: status::Status = await w.send_event("", "[DONE]");
+    return await w.finish();
+}
+
+fn _count_tokens(_tok: str, ctx: *u8) {
+    let p: *i64 = ctx as *i64;
+    { *p = (*p) +% (1 as i64); }
+}
+
+async fn _run_llm_srv(
+    take l: net::TcpListener,
+    r: *http_server::Router,
+    take s: wake::WakeSignal,
+) -> bool {
+    await http_server::serve_listener(l, r, s);
+    return true;
+}
+
+#[test]
+async fn llm_streaming_client_assembles_openai_compatible_sse_deltas() {
+    var router: http_server::Router = http_server::Router::new();
+    let _r: status::Status = router.sse(http::Method::Post, "/v1/chat/completions", _mock_llm_sse);
+    guard let result::Result::Ok(listener) = net::TcpListener::bind("127.0.0.1", 0 as u16) else {
+        assert false;
+        return;
+    };
+    let port: u16 = listener.local_port();
+    guard let option::Option::Some(shutdown) = wake::new() else {
+        assert false;
+        return;
+    };
+    var tasks: executor::TaskSet[bool] = executor::TaskSet[bool]::new();
+    let _sp: status::Status = tasks.push(_run_llm_srv(listener, #addr_of(router), shutdown.clone()));
+
+    var msgs: vec::Vec[ChatMessage] = vec::new::[ChatMessage]();
+    let _m: status::Status = msgs.append(ChatMessage {
+        role: "user".to_text(),
+        content: "Say hi".to_text(),
+    });
+    let req: ChatRequest = ChatRequest {
+        model: "demo-model".to_text(),
+        messages: msgs,
+        stream: true,
+    };
+    var token_count: i64 = 0 as i64;
+    let url: text::Text = "http://127.0.0.1:${port}/v1/chat/completions";
+    guard let result::Result::Ok(reply) = await stream_chat_completion(
+        url,
+        "test-key".to_text(),
+        req,
+        _count_tokens,
+        ctx: #addr_of(token_count) as *u8,
+    ) else {
+        assert false;
+        return;
+    };
+    assert token_count == (2 as i64);
+    assert reply.equals("Hello C+");
+
+    shutdown.wake();
+    let _done: option::Option[bool] = await tasks.next();
+}

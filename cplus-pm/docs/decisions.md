@@ -33,15 +33,25 @@ that tag.
 *Reopens if:* third-party packages need range constraints (`^1.4`). That
 brings a solver and a lockfile (D3) together, as one feature.
 
-## D3 — No lockfile — DECIDED
+## D3 — No lockfile — AMENDED 2026-12-02 (Integrity-only `Cplus.lock` for remote URLs)
 
-A lockfile records a resolution when the manifest admits more than one.
-Every C+ spec is exact, so the resolved set is a pure function of
-`Cplus.toml` — the manifest *is* the lockfile. Writing a second file that
-restates it would be drift waiting to happen.
+Originally: a lockfile records a resolution when the manifest admits more than
+one; every C+ spec is exact, so the manifest *is* the resolution.
 
-*Reopens with:* D2 (ranges), or D8 if hash pinning is added — a recorded
-hash needs a place to live, and that place is a lockfile.
+*Reopens with:* D2 (ranges), or D8 if hash pinning is added — a recorded hash
+needs a place to live, and that place is a lockfile.
+
+**Amendment (2026-12-02 — D8 integrity pinning):** D2 (exact pins, zero solver)
+remains **unchanged**. `Cplus.lock` is now written **strictly for third-party
+remote tree-URL dependencies** to give CI runners and teammates a shareable
+cryptographic identity (`source`, git `commit`, and canonical `tree = "sha256:..."`
+digest):
+
+- Projects whose dependencies are pure toolchain packages (`*`) **never** create
+  a `Cplus.lock` — the toolchain version itself is the pin.
+- Projects with remote URL dependencies generate/verify `Cplus.lock` on
+  `cpc pm install`, enforce it strictly with `cpc pm install --locked`, and
+  verify materialized trees offline with `cpc pm verify`.
 
 ## D4 — Root deps are explicit pins; no default org — DECIDED
 
@@ -102,7 +112,15 @@ the project. The old default's wrinkles (CWD-relative, missing from `cpc
 init`'s `.gitignore`) disappear because nothing lands in the project at
 all. `--cache` remains as an override for CI and sandboxes.
 
-## D8 — Record the commit, enforce only where the network is — DECIDED & IMPLEMENTED 2026-08-16
+## D8 — Record the commit, enforce only where the network is — AMENDED 2026-12-02 (`Cplus.lock` + `cpc pm verify`)
+
+The original D8 design recorded tag commits locally in `.cplus-vendor` and
+`<store>/tags/<repo>/<tag>`, noting that shareable hash verification across
+machines would reopen D3. That step is now implemented via `Cplus.lock` (see
+D3 amendment above): remote URL pins record both the resolved commit SHA and
+the canonical SHA-256 hash of the materialized package tree (`tree = "sha256:..."`),
+verified on fresh fetch, under `cpc pm install --locked`, and offline via
+`cpc pm verify`. Local tag-move detection remains active alongside `Cplus.lock`.
 
 The convention is: **a release tag is immutable.** The monorepo keeps that
 promise socially (every release is tagged, tags never move); third-party

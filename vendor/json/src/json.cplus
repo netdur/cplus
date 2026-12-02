@@ -26,6 +26,10 @@ import "stdlib/vec" as vec;
 import "stdlib/result" as result;
 import "stdlib/option" as option;
 import "stdlib/text" as text;
+import "stdlib/status" as status;
+import "stdlib/codec" as codec;
+import "stdlib/string_map" as string_map;
+import "stdlib/str" as _;
 
 extern fn malloc(n: usize) -> *u8;
 extern fn realloc(p: *u8, n: usize) -> *u8;
@@ -1471,5 +1475,1672 @@ fn a_non_finite_number_does_not_poison_the_document() {
     match Value::parse(out.view()) {
         result::Result[Value, ParseError]::Ok(_v) => { }
         result::Result[Value, ParseError]::Err(_e) => { assert false; }
+    }
+}
+
+// =========================================================================
+// Typed Codec (`stdlib/codec`), JSON Schema Draft 2020-12 Builder & Validator
+// =========================================================================
+
+// ---- 1. Streaming JSON Encoder (`codec::Encoder` backend) ----
+
+// Container state values on `_JsonEncState.stack`:
+//   0 = seq before first item
+//   1 = seq after an item (needs leading `,`)
+//   2 = map before first key
+//   3 = map right after `write_key` (value follows, no leading `,`)
+//   4 = map after a key/value pair (next key needs leading `,`)
+struct _JsonEncState {
+    buf: text::Text,
+    stack: vec::Vec[u8],
+    pretty: bool,
+    indent: usize,
+}
+
+fn _je_indent(ref st: _JsonEncState) -> status::Status {
+    if !st.pretty { return status::Status::Ok; }
+    let s0: status::Status = st.buf.append("\n");
+    if s0 != status::Status::Ok { return s0; }
+    var i: usize = 0 as usize;
+    while i < st.indent {
+        let s1: status::Status = st.buf.append("  ");
+        if s1 != status::Status::Ok { return s1; }
+        i = i +% (1 as usize);
+    }
+    return status::Status::Ok;
+}
+
+fn _je_before_value(ref st: _JsonEncState) -> status::Status {
+    let n: usize = st.stack.count();
+    if n == (0 as usize) { return status::Status::Ok; }
+    let top_idx: usize = n -% (1 as usize);
+    match st.stack.at(top_idx) {
+        option::Option::Some(tag) => {
+            if tag == (0 as u8) {
+                let _s: status::Status = st.stack.set(1 as u8, at: top_idx);
+                return _je_indent(st);
+            } else if tag == (1 as u8) {
+                let c: status::Status = st.buf.append(",");
+                if c != status::Status::Ok { return c; }
+                return _je_indent(st);
+            } else if tag == (3 as u8) {
+                let _s: status::Status = st.stack.set(4 as u8, at: top_idx);
+                return status::Status::Ok;
+            }
+        }
+        option::Option::None => {}
+    }
+    return status::Status::Ok;
+}
+
+fn _je_write_null(ctx: *u8) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    return (*st).buf.append("null");
+}
+
+fn _je_write_bool(ctx: *u8, v: bool) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    if v { return (*st).buf.append("true"); }
+    return (*st).buf.append("false");
+}
+
+fn _je_write_i64(ctx: *u8, v: i64) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    var tmp: [u8; 32] = [0 as u8; 32];
+    let n: i32 = snprintf(#addr_of(tmp[0]), 32 as usize, c"%lld", v);
+    if n <= (0 as i32) { return status::Status::InvalidInput; }
+    let s: str = #str_from_raw_parts(#addr_of(tmp[0]), n as usize);
+    return (*st).buf.append(s);
+}
+
+fn _je_write_u64(ctx: *u8, v: u64) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    var tmp: [u8; 32] = [0 as u8; 32];
+    let n: i32 = snprintf(#addr_of(tmp[0]), 32 as usize, c"%llu", v);
+    if n <= (0 as i32) { return status::Status::InvalidInput; }
+    let s: str = #str_from_raw_parts(#addr_of(tmp[0]), n as usize);
+    return (*st).buf.append(s);
+}
+
+fn _je_write_f64(ctx: *u8, v: f64) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    if v != v || (v - v) != 0.0f64 {
+        return (*st).buf.append("null");
+    }
+    var tmp: [u8; 48] = [0 as u8; 48];
+    let n: i32 = snprintf(#addr_of(tmp[0]), 48 as usize, c"%.17g", v);
+    if n <= (0 as i32) { return status::Status::InvalidInput; }
+    let s: str = #str_from_raw_parts(#addr_of(tmp[0]), n as usize);
+    return (*st).buf.append(s);
+}
+
+fn _je_write_quoted(ref buf: text::Text, s: str) -> status::Status {
+    let s0: status::Status = buf.append("\"");
+    if s0 != status::Status::Ok { return s0; }
+    let esc: text::Text = escape(s);
+    let s1: status::Status = buf.append(esc.view());
+    if s1 != status::Status::Ok { return s1; }
+    return buf.append("\"");
+}
+
+fn _je_write_str(ctx: *u8, v: str) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    return _je_write_quoted((*st).buf, v);
+}
+
+fn _je_begin_seq(ctx: *u8, _count: usize) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    let s0: status::Status = (*st).buf.append("[");
+    if s0 != status::Status::Ok { return s0; }
+    (*st).indent = (*st).indent +% (1 as usize);
+    return (*st).stack.append(0 as u8);
+}
+
+fn _je_end_seq(ctx: *u8) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let prev: option::Option[u8] = (*st).stack.remove_last();
+    if (*st).indent > (0 as usize) {
+        (*st).indent = (*st).indent -% (1 as usize);
+    }
+    match prev {
+        option::Option::Some(tag) => {
+            if tag == (1 as u8) {
+                let ind: status::Status = _je_indent(*st);
+                if ind != status::Status::Ok { return ind; }
+            }
+        }
+        option::Option::None => {}
+    }
+    return (*st).buf.append("]");
+}
+
+fn _je_begin_map(ctx: *u8, _count: usize) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let p: status::Status = _je_before_value(*st);
+    if p != status::Status::Ok { return p; }
+    let s0: status::Status = (*st).buf.append("{");
+    if s0 != status::Status::Ok { return s0; }
+    (*st).indent = (*st).indent +% (1 as usize);
+    return (*st).stack.append(2 as u8);
+}
+
+fn _je_write_key(ctx: *u8, key: str) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let n: usize = (*st).stack.count();
+    if n > (0 as usize) {
+        let top_idx: usize = n -% (1 as usize);
+        match (*st).stack.at(top_idx) {
+            option::Option::Some(tag) => {
+                if tag == (4 as u8) {
+                    let c: status::Status = (*st).buf.append(",");
+                    if c != status::Status::Ok { return c; }
+                }
+            }
+            option::Option::None => {}
+        }
+        let _s: status::Status = (*st).stack.set(3 as u8, at: top_idx);
+    }
+    let ind: status::Status = _je_indent(*st);
+    if ind != status::Status::Ok { return ind; }
+    let k: status::Status = _je_write_quoted((*st).buf, key);
+    if k != status::Status::Ok { return k; }
+    if (*st).pretty {
+        return (*st).buf.append(": ");
+    }
+    return (*st).buf.append(":");
+}
+
+fn _je_end_map(ctx: *u8) -> status::Status {
+    let st: *_JsonEncState = ctx as *_JsonEncState;
+    let prev: option::Option[u8] = (*st).stack.remove_last();
+    if (*st).indent > (0 as usize) {
+        (*st).indent = (*st).indent -% (1 as usize);
+    }
+    match prev {
+        option::Option::Some(tag) => {
+            if tag == (4 as u8) {
+                let ind: status::Status = _je_indent(*st);
+                if ind != status::Status::Ok { return ind; }
+            }
+        }
+        option::Option::None => {}
+    }
+    return (*st).buf.append("}");
+}
+
+static _JSON_ENCODER_VT: codec::EncoderVtable = codec::EncoderVtable {
+    write_null: _je_write_null,
+    write_bool: _je_write_bool,
+    write_i64: _je_write_i64,
+    write_u64: _je_write_u64,
+    write_f64: _je_write_f64,
+    write_str: _je_write_str,
+    begin_seq: _je_begin_seq,
+    end_seq: _je_end_seq,
+    begin_map: _je_begin_map,
+    write_key: _je_write_key,
+    end_map: _je_end_map,
+};
+
+// Serialize any `T: codec::Encode` directly to compact or pretty-printed JSON.
+fn encode_to_text[T: codec::Encode](value: T, pretty: bool = false) -> text::Text {
+    var st: _JsonEncState = _JsonEncState {
+        buf: text::new(),
+        stack: vec::new::[u8](),
+        pretty: pretty,
+        indent: 0 as usize,
+    };
+    var enc: codec::Encoder = codec::Encoder::from_vtable(
+        #addr_of(_JSON_ENCODER_VT),
+        #addr_of(st) as *u8,
+    );
+    let _s: status::Status = value.encode(enc);
+    let _JsonEncState { buf, stack, pretty, indent } = st;
+    let _drop_stack: vec::Vec[u8] = stack;
+    let _p: bool = pretty;
+    let _i: usize = indent;
+    return buf;
+}
+
+// Serialize any `T: codec::Encode` into a `json::Value` DOM.
+fn encode_to_value[T: codec::Encode](value: T) -> Value {
+    let raw: text::Text = encode_to_text::[T](value, pretty: false);
+    match Value::parse(raw.view()) {
+        result::Result::Ok(v) => { return v; }
+        result::Result::Err(_) => { return Value::Null; }
+    }
+}
+
+// ---- 2. Value-Backed JSON Decoder (`codec::Decoder` backend) ----
+
+struct _JsonDecFrame {
+    opaque node: *Value,
+    idx: usize,
+    kind: u8,
+}
+
+struct _JsonDecState {
+    frames: vec::Vec[_JsonDecFrame],
+}
+
+fn _val_array_elem_ptr(v: Value, idx: usize) -> option::Option[*Value] {
+    return match v {
+        Value::Array(arr) => arr.at_ptr(idx),
+        _ => option::Option[*Value]::None,
+    };
+}
+
+fn _val_object_val_ptr(v: Value, idx: usize) -> option::Option[*Value] {
+    return match v {
+        Value::Object(arr) => match arr.at_ptr(idx) {
+            option::Option::Some(mp) => option::Option[*Value]::Some(#addr_of((*mp).value)),
+            option::Option::None => option::Option[*Value]::None,
+        },
+        _ => option::Option[*Value]::None,
+    };
+}
+
+fn _jd_peek_current(ref st: _JsonDecState) -> option::Option[*Value] {
+    let n: usize = st.frames.count();
+    if n == (0 as usize) { return option::Option[*Value]::None; }
+    guard let option::Option::Some(fp) = st.frames.at_ptr(n -% (1 as usize)) else {
+        return option::Option[*Value]::None;
+    };
+    let kind: u8 = (*fp).kind;
+    let node: *Value = (*fp).node;
+    let idx: usize = (*fp).idx;
+    if kind == (0 as u8) {
+        return option::Option[*Value]::Some(node);
+    }
+    if kind == (1 as u8) {
+        return _val_array_elem_ptr(*node, idx);
+    }
+    if kind == (3 as u8) {
+        if idx == (0 as usize) { return option::Option[*Value]::None; }
+        return _val_object_val_ptr(*node, idx -% (1 as usize));
+    }
+    return option::Option[*Value]::None;
+}
+
+fn _jd_consume_current(ref st: _JsonDecState) {
+    let n: usize = st.frames.count();
+    if n == (0 as usize) { return; }
+    let top: usize = n -% (1 as usize);
+    guard let option::Option::Some(fp) = st.frames.at_ptr(top) else { return; };
+    let kind: u8 = (*fp).kind;
+    if kind == (0 as u8) {
+        let _r: option::Option[_JsonDecFrame] = st.frames.remove_last();
+    } else if kind == (1 as u8) {
+        (*fp).idx = (*fp).idx +% (1 as usize);
+    } else if kind == (3 as u8) {
+        (*fp).kind = 2 as u8;
+    }
+}
+
+fn _jd_is_null(ctx: *u8) -> bool {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    match _jd_peek_current(*st) {
+        option::Option::Some(vp) => { return (*vp).is_null(); }
+        option::Option::None => { return false; }
+    }
+}
+
+fn _jd_is_str(ctx: *u8) -> bool {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    match _jd_peek_current(*st) {
+        option::Option::Some(vp) => { return (*vp).is_text(); }
+        option::Option::None => { return false; }
+    }
+}
+
+fn _jd_read_null(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected null")
+        );
+    };
+    if !(*vp).is_null() {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected null")
+        );
+    }
+    _jd_consume_current(*st);
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+fn _jd_read_bool(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected boolean")
+        );
+    };
+    guard let option::Option::Some(b) = (*vp).as_boolean() else {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected boolean")
+        );
+    };
+    _jd_consume_current(*st);
+    return result::Result[bool, codec::DecodeError]::Ok(b);
+}
+
+fn _jd_read_i64(ctx: *u8) -> result::Result[i64, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[i64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected integer")
+        );
+    };
+    guard let option::Option::Some(num) = (*vp).as_number() else {
+        return result::Result[i64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected integer")
+        );
+    };
+    let iv: i64 = num as i64;
+    if (iv as f64) != num {
+        return result::Result[i64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::InvalidValue, "expected whole integer")
+        );
+    }
+    _jd_consume_current(*st);
+    return result::Result[i64, codec::DecodeError]::Ok(iv);
+}
+
+fn _jd_read_u64(ctx: *u8) -> result::Result[u64, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[u64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected unsigned integer")
+        );
+    };
+    guard let option::Option::Some(num) = (*vp).as_number() else {
+        return result::Result[u64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected unsigned integer")
+        );
+    };
+    if num < 0.0f64 {
+        return result::Result[u64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::Overflow, "negative number for unsigned integer")
+        );
+    }
+    let uv: u64 = num as u64;
+    if (uv as f64) != num {
+        return result::Result[u64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::InvalidValue, "expected whole unsigned integer")
+        );
+    }
+    _jd_consume_current(*st);
+    return result::Result[u64, codec::DecodeError]::Ok(uv);
+}
+
+fn _jd_read_f64(ctx: *u8) -> result::Result[f64, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[f64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected number")
+        );
+    };
+    guard let option::Option::Some(num) = (*vp).as_number() else {
+        return result::Result[f64, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected number")
+        );
+    };
+    _jd_consume_current(*st);
+    return result::Result[f64, codec::DecodeError]::Ok(num);
+}
+
+fn _jd_read_text(ctx: *u8) -> result::Result[text::Text, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[text::Text, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected string")
+        );
+    };
+    guard let option::Option::Some(t) = (*vp).as_text() else {
+        return result::Result[text::Text, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected string")
+        );
+    };
+    _jd_consume_current(*st);
+    return result::Result[text::Text, codec::DecodeError]::Ok(t);
+}
+
+fn _jd_begin_seq(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected array")
+        );
+    };
+    if !(*vp).is_array() {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected array")
+        );
+    }
+    _jd_consume_current(*st);
+    let _s: status::Status = (*st).frames.append(_JsonDecFrame {
+        node: vp,
+        idx: 0 as usize,
+        kind: 1 as u8,
+    });
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+fn _jd_has_next_seq(ctx: *u8) -> bool {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    let n: usize = (*st).frames.count();
+    if n == (0 as usize) { return false; }
+    guard let option::Option::Some(fp) = (*st).frames.at_ptr(n -% (1 as usize)) else {
+        return false;
+    };
+    if (*fp).kind != (1 as u8) { return false; }
+    let node: *Value = (*fp).node;
+    return (*fp).idx < (*node).item_count();
+}
+
+fn _jd_end_seq(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    let _r: option::Option[_JsonDecFrame] = (*st).frames.remove_last();
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+fn _jd_begin_map(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    guard let option::Option::Some(vp) = _jd_peek_current(*st) else {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected object")
+        );
+    };
+    if !(*vp).is_object() {
+        return result::Result[bool, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::UnexpectedType, "expected object")
+        );
+    }
+    _jd_consume_current(*st);
+    let _s: status::Status = (*st).frames.append(_JsonDecFrame {
+        node: vp,
+        idx: 0 as usize,
+        kind: 2 as u8,
+    });
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+fn _jd_next_key(ctx: *u8) -> result::Result[option::Option[text::Text], codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    let n: usize = (*st).frames.count();
+    if n == (0 as usize) {
+        return result::Result[option::Option[text::Text], codec::DecodeError]::Ok(
+            option::Option[text::Text]::None
+        );
+    }
+    guard let option::Option::Some(fp) = (*st).frames.at_ptr(n -% (1 as usize)) else {
+        return result::Result[option::Option[text::Text], codec::DecodeError]::Ok(
+            option::Option[text::Text]::None
+        );
+    };
+    let node: *Value = (*fp).node;
+    let idx: usize = (*fp).idx;
+    if idx >= (*node).item_count() {
+        return result::Result[option::Option[text::Text], codec::DecodeError]::Ok(
+            option::Option[text::Text]::None
+        );
+    }
+    guard let option::Option::Some(k) = (*node).key(at: idx) else {
+        return result::Result[option::Option[text::Text], codec::DecodeError]::Ok(
+            option::Option[text::Text]::None
+        );
+    };
+    (*fp).idx = idx +% (1 as usize);
+    (*fp).kind = 3 as u8;
+    return result::Result[option::Option[text::Text], codec::DecodeError]::Ok(
+        option::Option[text::Text]::Some(k)
+    );
+}
+
+fn _jd_skip_value(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    _jd_consume_current(*st);
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+fn _jd_end_map(ctx: *u8) -> result::Result[bool, codec::DecodeError] {
+    let st: *_JsonDecState = ctx as *_JsonDecState;
+    let _r: option::Option[_JsonDecFrame] = (*st).frames.remove_last();
+    return result::Result[bool, codec::DecodeError]::Ok(true);
+}
+
+static _JSON_DECODER_VT: codec::DecoderVtable = codec::DecoderVtable {
+    is_null: _jd_is_null,
+    is_str: _jd_is_str,
+    read_null: _jd_read_null,
+    read_bool: _jd_read_bool,
+    read_i64: _jd_read_i64,
+    read_u64: _jd_read_u64,
+    read_f64: _jd_read_f64,
+    read_text: _jd_read_text,
+    begin_seq: _jd_begin_seq,
+    has_next_seq: _jd_has_next_seq,
+    end_seq: _jd_end_seq,
+    begin_map: _jd_begin_map,
+    next_key: _jd_next_key,
+    skip_value: _jd_skip_value,
+    end_map: _jd_end_map,
+};
+
+// Decode any `T: codec::Decode` from an already-parsed `json::Value`.
+fn decode_from_value[T: codec::Decode](value: Value) -> result::Result[T, codec::DecodeError] {
+    var st: _JsonDecState = _JsonDecState { frames: vec::new::[_JsonDecFrame]() };
+    let _s: status::Status = st.frames.append(_JsonDecFrame {
+        node: #addr_of(value),
+        idx: 0 as usize,
+        kind: 0 as u8,
+    });
+    var dec: codec::Decoder = codec::Decoder::from_vtable(
+        #addr_of(_JSON_DECODER_VT),
+        #addr_of(st) as *u8,
+    );
+    return T::decode(dec);
+}
+
+// Parse JSON text and decode directly into any `T: codec::Decode`.
+fn decode_from_str[T: codec::Decode](source: str) -> result::Result[T, codec::DecodeError] {
+    guard let result::Result::Ok(val) = Value::parse(source: source) else result::Result::Err(_pe) {
+        return result::Result[T, codec::DecodeError]::Err(
+            codec::DecodeError::new(codec::DecodeErrorCode::Syntax, "invalid JSON syntax")
+        );
+    };
+    return decode_from_value::[T](val);
+}
+
+// ---- 3. `json::Value` itself implements `Encode`, `Decode`, `Schema` ----
+
+impl Value: codec::Encode {
+    fn encode(this, ref encoder: codec::Encoder) -> status::Status {
+        return match this {
+            Value::Null => encoder.write_null(),
+            Value::Bool(b) => encoder.write_bool(b),
+            Value::Number(n) => encoder.write_f64(n),
+            Value::Text(t) => encoder.write_str(t.view()),
+            Value::Array(arr) => {
+                let st0: status::Status = encoder.begin_seq(arr.count());
+                if st0 != status::Status::Ok { return st0; }
+                var i: usize = 0 as usize;
+                let n: usize = arr.count();
+                while i < n {
+                    match arr.at_ptr(i) {
+                        option::Option::Some(p) => {
+                            let ste: status::Status = (*p).encode(encoder);
+                            if ste != status::Status::Ok { return ste; }
+                        }
+                        option::Option::None => {}
+                    }
+                    i = i +% (1 as usize);
+                }
+                return encoder.end_seq();
+            }
+            Value::Object(arr) => {
+                let st0: status::Status = encoder.begin_map(arr.count());
+                if st0 != status::Status::Ok { return st0; }
+                var i: usize = 0 as usize;
+                let n: usize = arr.count();
+                while i < n {
+                    match arr.at_ptr(i) {
+                        option::Option::Some(mp) => {
+                            let stk: status::Status = encoder.write_key((*mp).key.view());
+                            if stk != status::Status::Ok { return stk; }
+                            let stv: status::Status = (*mp).value.encode(encoder);
+                            if stv != status::Status::Ok { return stv; }
+                        }
+                        option::Option::None => {}
+                    }
+                    i = i +% (1 as usize);
+                }
+                return encoder.end_map();
+            }
+        };
+    }
+}
+
+impl Value: codec::Decode {
+    fn decode(ref decoder: codec::Decoder) -> result::Result[Value, codec::DecodeError] {
+        if decoder.is_null() {
+            guard let result::Result::Ok(_ok) = decoder.read_null() else result::Result::Err(e) {
+                return result::Result[Value, codec::DecodeError]::Err(e);
+            };
+            return result::Result[Value, codec::DecodeError]::Ok(Value::Null);
+        }
+        if decoder.is_str() {
+            guard let result::Result::Ok(t) = decoder.read_text() else result::Result::Err(e) {
+                return result::Result[Value, codec::DecodeError]::Err(e);
+            };
+            return result::Result[Value, codec::DecodeError]::Ok(Value::Text(t));
+        }
+        match decoder.read_bool() {
+            result::Result::Ok(b) => { return result::Result[Value, codec::DecodeError]::Ok(Value::Bool(b)); }
+            result::Result::Err(_) => {}
+        }
+        match decoder.read_f64() {
+            result::Result::Ok(n) => { return result::Result[Value, codec::DecodeError]::Ok(Value::Number(n)); }
+            result::Result::Err(_) => {}
+        }
+        match decoder.begin_seq() {
+            result::Result::Ok(_) => {
+                var items: vec::Vec[Value] = vec::new::[Value]();
+                while decoder.has_next_seq() {
+                    guard let result::Result::Ok(item) = Value::decode(decoder) else result::Result::Err(e) {
+                        return result::Result[Value, codec::DecodeError]::Err(e);
+                    };
+                    let _a: status::Status = items.append(item);
+                }
+                guard let result::Result::Ok(_ok) = decoder.end_seq() else result::Result::Err(e) {
+                    return result::Result[Value, codec::DecodeError]::Err(e);
+                };
+                return result::Result[Value, codec::DecodeError]::Ok(Value::Array(items));
+            }
+            result::Result::Err(_) => {}
+        }
+        guard let result::Result::Ok(_okm) = decoder.begin_map() else result::Result::Err(e) {
+            return result::Result[Value, codec::DecodeError]::Err(e);
+        };
+        var members: vec::Vec[Member] = vec::new::[Member]();
+        loop {
+            guard let result::Result::Ok(optk) = decoder.next_key() else result::Result::Err(e) {
+                return result::Result[Value, codec::DecodeError]::Err(e);
+            };
+            match optk {
+                option::Option::Some(k) => {
+                    guard let result::Result::Ok(v) = Value::decode(decoder) else result::Result::Err(e) {
+                        return result::Result[Value, codec::DecodeError]::Err(e);
+                    };
+                    let _a: status::Status = members.append(Member { key: k, value: v });
+                }
+                option::Option::None => { break; }
+            }
+        }
+        guard let result::Result::Ok(_oke) = decoder.end_map() else result::Result::Err(e) {
+            return result::Result[Value, codec::DecodeError]::Err(e);
+        };
+        return result::Result[Value, codec::DecodeError]::Ok(Value::Object(members));
+    }
+}
+
+impl Value: codec::Schema {
+    fn schema(ref builder: codec::SchemaBuilder) {
+        builder.any_value();
+    }
+}
+
+// ---- 4. JSON Schema Draft 2020-12 Builder (`codec::SchemaBuilder` backend) ----
+
+struct _SchemaFrame {
+    kind: u8,
+    name: text::Text,
+    desc: text::Text,
+    required: bool,
+    props: vec::Vec[Member],
+    list: vec::Vec[Value],
+    child: option::Option[Value],
+}
+
+struct _SchemaSink {
+    stack: vec::Vec[_SchemaFrame],
+    root: option::Option[Value],
+}
+
+fn _sf_empty(kind: u8, name: str, desc: str, required: bool) -> _SchemaFrame {
+    return _SchemaFrame {
+        kind: kind,
+        name: name.to_text(),
+        desc: desc.to_text(),
+        required: required,
+        props: vec::new::[Member](),
+        list: vec::new::[Value](),
+        child: option::Option[Value]::None,
+    };
+}
+
+fn _schema_push_node(ref sink: _SchemaSink, take node: Value) {
+    let n: usize = sink.stack.count();
+    if n == (0 as usize) {
+        sink.root = option::Option[Value]::Some(node);
+        return;
+    }
+    guard let option::Option::Some(fp) = sink.stack.at_ptr(n -% (1 as usize)) else { return; };
+    (*fp).child = option::Option[Value]::Some(node);
+}
+
+fn _schema_member(k: str, take v: Value) -> Member {
+    return Member { key: k.to_text(), value: v };
+}
+
+fn _attach_desc(take node: Value, take desc: text::Text) -> Value {
+    if desc.is_empty() { return node; }
+    return match node {
+        Value::Object(ms_in) => {
+            var ms: vec::Vec[Member] = ms_in;
+            let _d: status::Status = ms.append(_schema_member("description", Value::Text(desc)));
+            Value::Object(ms)
+        }
+        other => other,
+    };
+}
+
+fn _sc_primitive(ctx: *u8, kind: codec::SchemaPrimitive) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let tname: str = match kind {
+        codec::SchemaPrimitive::Null => "null",
+        codec::SchemaPrimitive::Bool => "boolean",
+        codec::SchemaPrimitive::Integer => "integer",
+        codec::SchemaPrimitive::Number => "number",
+        codec::SchemaPrimitive::String => "string",
+    };
+    var ms: vec::Vec[Member] = vec::new::[Member]();
+    let _a: status::Status = ms.append(_schema_member("type", Value::text(tname)));
+    _schema_push_node(*sink, Value::Object(ms));
+}
+
+fn _sc_const_string(ctx: *u8, v: str) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    var ms: vec::Vec[Member] = vec::new::[Member]();
+    let _a: status::Status = ms.append(_schema_member("const", Value::text(v)));
+    _schema_push_node(*sink, Value::Object(ms));
+}
+
+fn _sc_any_value(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    _schema_push_node(*sink, Value::Object(vec::new::[Member]()));
+}
+
+fn _sc_nullable_begin(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(4 as u8, "", "", false));
+}
+
+fn _sc_nullable_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _n: text::Text = name; let _d: text::Text = desc;
+    let _r: bool = required; let _p: vec::Vec[Member] = props; let _l: vec::Vec[Value] = list;
+    var branches: vec::Vec[Value] = vec::new::[Value]();
+    match child {
+        option::Option::Some(inner) => { let _a: status::Status = branches.append(inner); }
+        option::Option::None => {}
+    }
+    var null_s: vec::Vec[Member] = vec::new::[Member]();
+    let _nu: status::Status = null_s.append(_schema_member("type", Value::text("null")));
+    let _b: status::Status = branches.append(Value::Object(null_s));
+    var obj: vec::Vec[Member] = vec::new::[Member]();
+    let _c: status::Status = obj.append(_schema_member("anyOf", Value::Array(branches)));
+    _schema_push_node(*sink, Value::Object(obj));
+}
+
+fn _sc_array_begin(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(2 as u8, "", "", false));
+}
+
+fn _sc_array_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _n: text::Text = name; let _d: text::Text = desc;
+    let _r: bool = required; let _p: vec::Vec[Member] = props; let _l: vec::Vec[Value] = list;
+    var obj: vec::Vec[Member] = vec::new::[Member]();
+    let _a: status::Status = obj.append(_schema_member("type", Value::text("array")));
+    match child {
+        option::Option::Some(inner) => { let _b: status::Status = obj.append(_schema_member("items", inner)); }
+        option::Option::None => {}
+    }
+    _schema_push_node(*sink, Value::Object(obj));
+}
+
+fn _sc_map_begin(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(3 as u8, "", "", false));
+}
+
+fn _sc_map_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _n: text::Text = name; let _d: text::Text = desc;
+    let _r: bool = required; let _p: vec::Vec[Member] = props; let _l: vec::Vec[Value] = list;
+    var obj: vec::Vec[Member] = vec::new::[Member]();
+    let _a: status::Status = obj.append(_schema_member("type", Value::text("object")));
+    match child {
+        option::Option::Some(inner) => {
+            let _b: status::Status = obj.append(_schema_member("additionalProperties", inner));
+        }
+        option::Option::None => {}
+    }
+    _schema_push_node(*sink, Value::Object(obj));
+}
+
+fn _sc_object_begin(ctx: *u8, name: str, desc: str) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(0 as u8, name, desc, false));
+}
+
+fn _sc_field_begin(ctx: *u8, name: str, required: bool, desc: str) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(1 as u8, name, desc, required));
+}
+
+fn _sc_field_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _p: vec::Vec[Member] = props; let _l: vec::Vec[Value] = list;
+    let raw_child: Value = match child {
+        option::Option::Some(c) => c,
+        option::Option::None => Value::Object(vec::new::[Member]()),
+    };
+    let fschema: Value = _attach_desc(raw_child, desc);
+    let n: usize = (*sink).stack.count();
+    if n == (0 as usize) { return; }
+    guard let option::Option::Some(parent) = (*sink).stack.at_ptr(n -% (1 as usize)) else { return; };
+    let req_name: text::Text = name.clone();
+    let _ap: status::Status = (*parent).props.append(Member { key: name, value: fschema });
+    if required {
+        let _ar: status::Status = (*parent).list.append(Value::Text(req_name));
+    }
+}
+
+fn _sc_object_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _r: bool = required; let _c: option::Option[Value] = child;
+    var obj: vec::Vec[Member] = vec::new::[Member]();
+    let _t: status::Status = obj.append(_schema_member("type", Value::text("object")));
+    if !name.is_empty() {
+        let _ti: status::Status = obj.append(_schema_member("title", Value::Text(name)));
+    }
+    if !desc.is_empty() {
+        let _de: status::Status = obj.append(_schema_member("description", Value::Text(desc)));
+    }
+    let _p: status::Status = obj.append(_schema_member("properties", Value::Object(props)));
+    if !list.is_empty() {
+        let _req: status::Status = obj.append(_schema_member("required", Value::Array(list)));
+    }
+    _schema_push_node(*sink, Value::Object(obj));
+}
+
+fn _sc_string_enum_begin(ctx: *u8, name: str, desc: str) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(5 as u8, name, desc, false));
+}
+
+fn _sc_string_enum_variant(ctx: *u8, name: str) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let n: usize = (*sink).stack.count();
+    if n == (0 as usize) { return; }
+    guard let option::Option::Some(fp) = (*sink).stack.at_ptr(n -% (1 as usize)) else { return; };
+    let _a: status::Status = (*fp).list.append(Value::text(name));
+}
+
+fn _sc_string_enum_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _r: bool = required; let _p: vec::Vec[Member] = props;
+    let _c: option::Option[Value] = child;
+    var obj: vec::Vec[Member] = vec::new::[Member]();
+    let _t: status::Status = obj.append(_schema_member("type", Value::text("string")));
+    if !name.is_empty() {
+        let _ti: status::Status = obj.append(_schema_member("title", Value::Text(name)));
+    }
+    if !desc.is_empty() {
+        let _de: status::Status = obj.append(_schema_member("description", Value::Text(desc)));
+    }
+    let _e: status::Status = obj.append(_schema_member("enum", Value::Array(list)));
+    _schema_push_node(*sink, Value::Object(obj));
+}
+
+fn _sc_one_of_begin(ctx: *u8, name: str, desc: str) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(6 as u8, name, desc, false));
+}
+
+fn _sc_one_of_branch_begin(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    let _a: status::Status = (*sink).stack.append(_sf_empty(7 as u8, "", "", false));
+}
+
+fn _sc_one_of_branch_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _n: text::Text = name; let _d: text::Text = desc;
+    let _r: bool = required; let _p: vec::Vec[Member] = props; let _l: vec::Vec[Value] = list;
+    let branch: Value = match child {
+        option::Option::Some(c) => c,
+        option::Option::None => Value::Object(vec::new::[Member]()),
+    };
+    let n: usize = (*sink).stack.count();
+    if n == (0 as usize) { return; }
+    guard let option::Option::Some(parent) = (*sink).stack.at_ptr(n -% (1 as usize)) else { return; };
+    let _a: status::Status = (*parent).list.append(branch);
+}
+
+fn _sc_one_of_end(ctx: *u8) {
+    let sink: *_SchemaSink = ctx as *_SchemaSink;
+    guard let option::Option::Some(fr) = (*sink).stack.remove_last() else { return; };
+    let _SchemaFrame { kind, name, desc, required, props, list, child } = fr;
+    let _k: u8 = kind; let _r: bool = required; let _p: vec::Vec[Member] = props;
+    let _c: option::Option[Value] = child;
+    var obj: vec::Vec[Member] = vec::new::[Member]();
+    if !name.is_empty() {
+        let _ti: status::Status = obj.append(_schema_member("title", Value::Text(name)));
+    }
+    if !desc.is_empty() {
+        let _de: status::Status = obj.append(_schema_member("description", Value::Text(desc)));
+    }
+    let _o: status::Status = obj.append(_schema_member("oneOf", Value::Array(list)));
+    _schema_push_node(*sink, Value::Object(obj));
+}
+
+static _JSON_SCHEMA_VT: codec::SchemaVtable = codec::SchemaVtable {
+    primitive: _sc_primitive,
+    nullable_begin: _sc_nullable_begin,
+    nullable_end: _sc_nullable_end,
+    array_begin: _sc_array_begin,
+    array_end: _sc_array_end,
+    map_begin: _sc_map_begin,
+    map_end: _sc_map_end,
+    object_begin: _sc_object_begin,
+    field_begin: _sc_field_begin,
+    field_end: _sc_field_end,
+    object_end: _sc_object_end,
+    string_enum_begin: _sc_string_enum_begin,
+    string_enum_variant: _sc_string_enum_variant,
+    string_enum_end: _sc_string_enum_end,
+    one_of_begin: _sc_one_of_begin,
+    one_of_branch_begin: _sc_one_of_branch_begin,
+    one_of_branch_end: _sc_one_of_branch_end,
+    one_of_end: _sc_one_of_end,
+    const_string: _sc_const_string,
+    any_value: _sc_any_value,
+};
+
+// Generate a JSON Schema Draft 2020-12 `Value` for any `T: codec::Schema`.
+fn schema_of[T: codec::Schema]() -> Value {
+    var sink: _SchemaSink = _SchemaSink {
+        stack: vec::new::[_SchemaFrame](),
+        root: option::Option[Value]::None,
+    };
+    var sb: codec::SchemaBuilder = codec::SchemaBuilder::from_vtable(
+        #addr_of(_JSON_SCHEMA_VT),
+        #addr_of(sink) as *u8,
+    );
+    T::schema(sb);
+    let _SchemaSink { stack, root } = sink;
+    let _ds: vec::Vec[_SchemaFrame] = stack;
+    return match root {
+        option::Option::Some(v) => v,
+        option::Option::None => Value::Object(vec::new::[Member]()),
+    };
+}
+
+// ---- 5. JSON Schema Draft 2020-12 Validator ----
+
+struct ValidationError {
+    path: text::Text,
+    message: text::Text,
+}
+
+fn _val_matches_type(v: Value, expected: str) -> bool {
+    if expected == "null" { return v.is_null(); }
+    if expected == "boolean" { return v.is_boolean(); }
+    if expected == "string" { return v.is_text(); }
+    if expected == "array" { return v.is_array(); }
+    if expected == "object" { return v.is_object(); }
+    if expected == "number" { return v.is_number(); }
+    if expected == "integer" {
+        match v.as_number() {
+            option::Option::Some(n) => {
+                let iv: i64 = n as i64;
+                return (iv as f64) == n;
+            }
+            option::Option::None => { return false; }
+        }
+    }
+    return true;
+}
+
+fn _val_eq(a: Value, b: Value) -> bool {
+    let sa: text::Text = a.to_text();
+    let sb: text::Text = b.to_text();
+    return sa.view() == sb.view();
+}
+
+fn _join_path(base: str, seg: str) -> text::Text {
+    if base.count() == (0 as usize) { return seg.to_text(); }
+    var out: text::Text = base.to_text();
+    if !seg.has_prefix("[") {
+        let _d: status::Status = out.append(".");
+    }
+    let _s: status::Status = out.append(seg);
+    return out;
+}
+
+fn _validate_into(v: Value, schema: Value, path: str, ref errs: vec::Vec[ValidationError]) {
+    if !schema.is_object() { return; }
+
+    match schema.value(for_key: "type") {
+        option::Option::Some(tv) => {
+            match tv.as_text() {
+                option::Option::Some(ts) => {
+                    if !_val_matches_type(v, ts.view()) {
+                        let _a: status::Status = errs.append(ValidationError {
+                            path: path.to_text(),
+                            message: "type mismatch: expected ${ts.view()}",
+                        });
+                        return;
+                    }
+                }
+                option::Option::None => {
+                    if tv.is_array() {
+                        var ok_any: bool = false;
+                        var i: usize = 0 as usize;
+                        let n: usize = tv.item_count();
+                        while i < n {
+                            match tv.item(at: i) {
+                                option::Option::Some(ti) => {
+                                    match ti.as_text() {
+                                        option::Option::Some(ts) => {
+                                            if _val_matches_type(v, ts.view()) { ok_any = true; }
+                                        }
+                                        option::Option::None => {}
+                                    }
+                                }
+                                option::Option::None => {}
+                            }
+                            i = i +% (1 as usize);
+                        }
+                        if !ok_any {
+                            let _a: status::Status = errs.append(ValidationError {
+                                path: path.to_text(),
+                                message: "value did not match any allowed type".to_text(),
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        option::Option::None => {}
+    }
+
+    match schema.value(for_key: "const") {
+        option::Option::Some(cv) => {
+            if !_val_eq(v, cv) {
+                let _a: status::Status = errs.append(ValidationError {
+                    path: path.to_text(),
+                    message: "value does not match const".to_text(),
+                });
+            }
+        }
+        option::Option::None => {}
+    }
+
+    match schema.value(for_key: "enum") {
+        option::Option::Some(ev) => {
+            if ev.is_array() {
+                var matched: bool = false;
+                var i: usize = 0 as usize;
+                let n: usize = ev.item_count();
+                while i < n {
+                    match ev.item(at: i) {
+                        option::Option::Some(cand) => {
+                            if _val_eq(v, cand) { matched = true; break; }
+                        }
+                        option::Option::None => {}
+                    }
+                    i = i +% (1 as usize);
+                }
+                if !matched {
+                    let _a: status::Status = errs.append(ValidationError {
+                        path: path.to_text(),
+                        message: "value is not one of the allowed enum variants".to_text(),
+                    });
+                }
+            }
+        }
+        option::Option::None => {}
+    }
+
+    match v.as_number() {
+        option::Option::Some(num) => {
+            match schema.value(for_key: "minimum") {
+                option::Option::Some(mv) => {
+                    match mv.as_number() {
+                        option::Option::Some(min_n) => {
+                            if num < min_n {
+                                let _a: status::Status = errs.append(ValidationError {
+                                    path: path.to_text(),
+                                    message: "number is below minimum".to_text(),
+                                });
+                            }
+                        }
+                        option::Option::None => {}
+                    }
+                }
+                option::Option::None => {}
+            }
+            match schema.value(for_key: "maximum") {
+                option::Option::Some(mv) => {
+                    match mv.as_number() {
+                        option::Option::Some(max_n) => {
+                            if num > max_n {
+                                let _a: status::Status = errs.append(ValidationError {
+                                    path: path.to_text(),
+                                    message: "number exceeds maximum".to_text(),
+                                });
+                            }
+                        }
+                        option::Option::None => {}
+                    }
+                }
+                option::Option::None => {}
+            }
+        }
+        option::Option::None => {}
+    }
+
+    match v.as_text() {
+        option::Option::Some(t) => {
+            let len: usize = t.count();
+            match schema.value(for_key: "minLength") {
+                option::Option::Some(mv) => {
+                    match mv.as_number() {
+                        option::Option::Some(mn) => {
+                            if (len as f64) < mn {
+                                let _a: status::Status = errs.append(ValidationError {
+                                    path: path.to_text(),
+                                    message: "string is shorter than minLength".to_text(),
+                                });
+                            }
+                        }
+                        option::Option::None => {}
+                    }
+                }
+                option::Option::None => {}
+            }
+            match schema.value(for_key: "maxLength") {
+                option::Option::Some(mv) => {
+                    match mv.as_number() {
+                        option::Option::Some(mx) => {
+                            if (len as f64) > mx {
+                                let _a: status::Status = errs.append(ValidationError {
+                                    path: path.to_text(),
+                                    message: "string exceeds maxLength".to_text(),
+                                });
+                            }
+                        }
+                        option::Option::None => {}
+                    }
+                }
+                option::Option::None => {}
+            }
+        }
+        option::Option::None => {}
+    }
+
+    if v.is_object() {
+        match schema.value(for_key: "required") {
+            option::Option::Some(req_arr) => {
+                var i: usize = 0 as usize;
+                let n: usize = req_arr.item_count();
+                while i < n {
+                    match req_arr.item(at: i) {
+                        option::Option::Some(rv) => {
+                            match rv.as_text() {
+                                option::Option::Some(rk) => {
+                                    if !v.has(rk.view()) {
+                                        let fp: text::Text = _join_path(path, rk.view());
+                                        let _a: status::Status = errs.append(ValidationError {
+                                            path: fp,
+                                            message: "missing required property".to_text(),
+                                        });
+                                    }
+                                }
+                                option::Option::None => {}
+                            }
+                        }
+                        option::Option::None => {}
+                    }
+                    i = i +% (1 as usize);
+                }
+            }
+            option::Option::None => {}
+        }
+        var mi: usize = 0 as usize;
+        let mn: usize = v.item_count();
+        while mi < mn {
+            match v.key(at: mi) {
+                option::Option::Some(mk) => {
+                    match v.object_value(at: mi) {
+                        option::Option::Some(mv) => {
+                            let child_path: text::Text = _join_path(path, mk.view());
+                            var handled: bool = false;
+                            match schema.value(for_key: "properties") {
+                                option::Option::Some(ref_p) => {
+                                    match ref_p.value(for_key: mk.view()) {
+                                        option::Option::Some(ps) => {
+                                            _validate_into(mv, ps, child_path.view(), errs);
+                                            handled = true;
+                                        }
+                                        option::Option::None => {}
+                                    }
+                                }
+                                option::Option::None => {}
+                            }
+                            if !handled {
+                                match schema.value(for_key: "additionalProperties") {
+                                    option::Option::Some(ap) => {
+                                        match ap.as_boolean() {
+                                            option::Option::Some(allowed) => {
+                                                if !allowed {
+                                                    let _a: status::Status = errs.append(ValidationError {
+                                                        path: child_path,
+                                                        message: "additional property not allowed".to_text(),
+                                                    });
+                                                }
+                                            }
+                                            option::Option::None => {
+                                                _validate_into(mv, ap, child_path.view(), errs);
+                                            }
+                                        }
+                                    }
+                                    option::Option::None => {}
+                                }
+                            }
+                        }
+                        option::Option::None => {}
+                    }
+                }
+                option::Option::None => {}
+            }
+            mi = mi +% (1 as usize);
+        }
+    }
+
+    if v.is_array() {
+        let len: usize = v.item_count();
+        match schema.value(for_key: "minItems") {
+            option::Option::Some(mv) => {
+                match mv.as_number() {
+                    option::Option::Some(mn) => {
+                        if (len as f64) < mn {
+                            let _a: status::Status = errs.append(ValidationError {
+                                path: path.to_text(),
+                                message: "array has fewer items than minItems".to_text(),
+                            });
+                        }
+                    }
+                    option::Option::None => {}
+                }
+            }
+            option::Option::None => {}
+        }
+        match schema.value(for_key: "maxItems") {
+            option::Option::Some(mv) => {
+                match mv.as_number() {
+                    option::Option::Some(mx) => {
+                        if (len as f64) > mx {
+                            let _a: status::Status = errs.append(ValidationError {
+                                path: path.to_text(),
+                                message: "array has more items than maxItems".to_text(),
+                            });
+                        }
+                    }
+                    option::Option::None => {}
+                }
+            }
+            option::Option::None => {}
+        }
+        match schema.value(for_key: "items") {
+            option::Option::Some(item_schema) => {
+                var i: usize = 0 as usize;
+                while i < len {
+                    match v.item(at: i) {
+                        option::Option::Some(elem) => {
+                            let seg: text::Text = "[${i}]";
+                            let cp: text::Text = _join_path(path, seg.view());
+                            _validate_into(elem, item_schema, cp.view(), errs);
+                        }
+                        option::Option::None => {}
+                    }
+                    i = i +% (1 as usize);
+                }
+            }
+            option::Option::None => {}
+        }
+    }
+
+    match schema.value(for_key: "anyOf") {
+        option::Option::Some(arr) => {
+            var passed: usize = 0 as usize;
+            var i: usize = 0 as usize;
+            let n: usize = arr.item_count();
+            while i < n {
+                match arr.item(at: i) {
+                    option::Option::Some(sub) => {
+                        var sub_errs: vec::Vec[ValidationError] = vec::new::[ValidationError]();
+                        _validate_into(v, sub, path, sub_errs);
+                        if sub_errs.is_empty() { passed = passed +% (1 as usize); break; }
+                    }
+                    option::Option::None => {}
+                }
+                i = i +% (1 as usize);
+            }
+            if passed == (0 as usize) {
+                let _a: status::Status = errs.append(ValidationError {
+                    path: path.to_text(),
+                    message: "value matched none of anyOf schemas".to_text(),
+                });
+            }
+        }
+        option::Option::None => {}
+    }
+
+    match schema.value(for_key: "oneOf") {
+        option::Option::Some(arr) => {
+            var passed: usize = 0 as usize;
+            var i: usize = 0 as usize;
+            let n: usize = arr.item_count();
+            while i < n {
+                match arr.item(at: i) {
+                    option::Option::Some(sub) => {
+                        var sub_errs: vec::Vec[ValidationError] = vec::new::[ValidationError]();
+                        _validate_into(v, sub, path, sub_errs);
+                        if sub_errs.is_empty() { passed = passed +% (1 as usize); }
+                    }
+                    option::Option::None => {}
+                }
+                i = i +% (1 as usize);
+            }
+            if passed != (1 as usize) {
+                let _a: status::Status = errs.append(ValidationError {
+                    path: path.to_text(),
+                    message: "value did not match exactly one schema in oneOf".to_text(),
+                });
+            }
+        }
+        option::Option::None => {}
+    }
+
+    match schema.value(for_key: "allOf") {
+        option::Option::Some(arr) => {
+            var i: usize = 0 as usize;
+            let n: usize = arr.item_count();
+            while i < n {
+                match arr.item(at: i) {
+                    option::Option::Some(sub) => {
+                        _validate_into(v, sub, path, errs);
+                    }
+                    option::Option::None => {}
+                }
+                i = i +% (1 as usize);
+            }
+        }
+        option::Option::None => {}
+    }
+}
+
+// Validate a `json::Value` against a JSON Schema Draft 2020-12 `Value`.
+fn validate(value: Value, against: Value) -> result::Result[bool, vec::Vec[ValidationError]] {
+    var errs: vec::Vec[ValidationError] = vec::new::[ValidationError]();
+    _validate_into(value, against, "", errs);
+    if errs.is_empty() {
+        return result::Result[bool, vec::Vec[ValidationError]]::Ok(true);
+    }
+    return result::Result[bool, vec::Vec[ValidationError]]::Err(errs);
+}
+
+// ───────────────────── Derived Codec & Schema Tests ─────────────────────
+
+enum _TestRole {
+    #[rename("admin")]
+    Admin,
+    #[rename("member")]
+    Member,
+}
+impl _TestRole: codec::Encode {}
+impl _TestRole: codec::Decode {}
+impl _TestRole: codec::Schema {}
+
+enum _TestShape {
+    Empty,
+    Circle(f64),
+    Rect(f64, f64),
+}
+impl _TestShape: codec::Encode {}
+impl _TestShape: codec::Decode {}
+impl _TestShape: codec::Schema {}
+
+#[tag("type")]
+enum _TestEvent {
+    Ping,
+    #[rename("text_delta")]
+    TextDelta(text::Text),
+}
+impl _TestEvent: codec::Encode {}
+impl _TestEvent: codec::Decode {}
+impl _TestEvent: codec::Schema {}
+
+#[doc("A tool call request")]
+struct _TestToolReq {
+    #[rename("tool_name")]
+    #[doc("Registered tool identifier")]
+    name: text::Text,
+    role: _TestRole,
+    args: vec::Vec[i32],
+    note: option::Option[text::Text],
+    #[default]
+    retries: i64,
+    #[skip]
+    _local_only: i32,
+}
+impl _TestToolReq: codec::Encode {}
+impl _TestToolReq: codec::Decode {}
+impl _TestToolReq: codec::Schema {}
+
+#[test]
+fn derived_struct_roundtrips_json_with_rename_skip_default_and_option() {
+    var args: vec::Vec[i32] = vec::new::[i32]();
+    let _a1: status::Status = args.append(10);
+    let _a2: status::Status = args.append(20);
+    let req: _TestToolReq = _TestToolReq {
+        name: "search".to_text(),
+        role: _TestRole::Admin,
+        args: args,
+        note: option::Option[text::Text]::Some("fast".to_text()),
+        retries: 3 as i64,
+        _local_only: 77,
+    };
+    let wire: text::Text = encode_to_text::[_TestToolReq](req);
+    assert wire.contains("\"tool_name\":\"search\"");
+    assert wire.contains("\"role\":\"admin\"");
+    assert wire.contains("\"args\":[10,20]");
+    assert wire.contains("\"note\":\"fast\"");
+    assert !wire.contains("_local_only");
+
+    guard let result::Result::Ok(dec) = decode_from_str::[_TestToolReq](wire.view()) else {
+        assert false;
+        return;
+    };
+    assert dec.name.view() == "search";
+    assert dec.role == _TestRole::Admin;
+    assert dec.args.count() == (2 as usize);
+    assert dec.retries == (3 as i64);
+    assert dec._local_only == 0;
+    match dec.note {
+        option::Option::Some(n) => { assert n.view() == "fast"; }
+        option::Option::None => { assert false; }
+    }
+
+    let minimal: str = "{\"tool_name\":\"ping\",\"role\":\"member\",\"args\":[],\"extra\":true}";
+    guard let result::Result::Ok(dec2) = decode_from_str::[_TestToolReq](minimal) else {
+        assert false;
+        return;
+    };
+    assert dec2.name.view() == "ping";
+    assert dec2.role == _TestRole::Member;
+    assert dec2.retries == (0 as i64);
+    match dec2.note {
+        option::Option::Some(_) => { assert false; }
+        option::Option::None => {}
+    }
+}
+
+#[test]
+fn derived_payload_enums_roundtrip_external_and_tagged() {
+    let s1: _TestShape = _TestShape::Circle(2.5f64);
+    let w1: text::Text = encode_to_text::[_TestShape](s1);
+    assert w1.view() == "{\"Circle\":2.5}";
+    guard let result::Result::Ok(d1) = decode_from_str::[_TestShape](w1.view()) else {
+        assert false;
+        return;
+    };
+    match d1 {
+        _TestShape::Circle(r) => { assert r == 2.5f64; }
+        _ => { assert false; }
+    }
+
+    let s2: _TestShape = _TestShape::Rect(3.0f64, 4.0f64);
+    let w2: text::Text = encode_to_text::[_TestShape](s2);
+    assert w2.view() == "{\"Rect\":[3,4]}";
+    guard let result::Result::Ok(d2) = decode_from_str::[_TestShape](w2.view()) else {
+        assert false;
+        return;
+    };
+    match d2 {
+        _TestShape::Rect(w, h) => { assert w == 3.0f64 && h == 4.0f64; }
+        _ => { assert false; }
+    }
+
+    let e1: _TestEvent = _TestEvent::TextDelta("hello".to_text());
+    let we1: text::Text = encode_to_text::[_TestEvent](e1);
+    assert we1.contains("\"type\":\"text_delta\"");
+    assert we1.contains("\"value\":\"hello\"");
+    guard let result::Result::Ok(de1) = decode_from_str::[_TestEvent](we1.view()) else {
+        assert false;
+        return;
+    };
+    match de1 {
+        _TestEvent::TextDelta(t) => { assert t.view() == "hello"; }
+        _ => { assert false; }
+    }
+
+    let e2: _TestEvent = _TestEvent::Ping;
+    let we2: text::Text = encode_to_text::[_TestEvent](e2);
+    assert we2.view() == "{\"type\":\"Ping\"}";
+    guard let result::Result::Ok(de2) = decode_from_str::[_TestEvent](we2.view()) else {
+        assert false;
+        return;
+    };
+    match de2 {
+        _TestEvent::Ping => {}
+        _ => { assert false; }
+    }
+}
+
+#[test]
+fn derived_schema_validates_valid_and_rejects_invalid_json() {
+    let schema: Value = schema_of::[_TestToolReq]();
+    let sjson: text::Text = schema.to_text();
+    assert sjson.contains("\"tool_name\"");
+    assert sjson.contains("\"Registered tool identifier\"");
+    assert !sjson.contains("_local_only");
+
+    let valid: Value = parse_ok("{\"tool_name\":\"run\",\"role\":\"admin\",\"args\":[1,2],\"note\":null}");
+    match validate(valid, against: schema) {
+        result::Result::Ok(_) => {}
+        result::Result::Err(_) => { assert false; }
+    }
+
+    let bad: Value = parse_ok("{\"role\":\"superuser\",\"args\":[\"oops\"]}");
+    match validate(bad, against: schema) {
+        result::Result::Ok(_) => { assert false; }
+        result::Result::Err(errs) => {
+            assert errs.count() >= (3 as usize);
+        }
+    }
+}
+
+struct _TestInner {
+    count: i64,
+}
+impl _TestInner: codec::Encode {}
+impl _TestInner: codec::Decode {}
+impl _TestInner: codec::Schema {}
+
+struct _TestOuter {
+    labels: string_map::StringMap[text::Text],
+    inner: _TestInner,
+}
+impl _TestOuter: codec::Encode {}
+impl _TestOuter: codec::Decode {}
+impl _TestOuter: codec::Schema {}
+
+#[test]
+fn derived_string_map_roundtrips_and_decode_errors_report_nested_paths() {
+    var labels: string_map::StringMap[text::Text] = string_map::new::[text::Text]();
+    let _i1: status::Status = labels.insert("env".to_text(), "prod".to_text());
+    let _i2: status::Status = labels.insert("tier".to_text(), "gold".to_text());
+    let outer: _TestOuter = _TestOuter {
+        labels: labels,
+        inner: _TestInner { count: 42 as i64 },
+    };
+    let wire: text::Text = encode_to_text::[_TestOuter](outer);
+    guard let result::Result::Ok(dec) = decode_from_str::[_TestOuter](wire.view()) else {
+        assert false;
+        return;
+    };
+    assert dec.inner.count == (42 as i64);
+    assert dec.labels.count() == (2 as usize);
+    match dec.labels.get_ptr("env") {
+        option::Option::Some(v) => { assert (*v).view() == "prod"; }
+        option::Option::None => { assert false; }
+    }
+    match dec.labels.get_ptr("tier") {
+        option::Option::Some(v) => { assert (*v).view() == "gold"; }
+        option::Option::None => { assert false; }
+    }
+
+    // Missing required field reports its wire name as the error path.
+    match decode_from_str::[_TestToolReq]("{\"role\":\"admin\",\"args\":[]}") {
+        result::Result::Ok(_) => { assert false; }
+        result::Result::Err(err) => {
+            assert err.code == codec::DecodeErrorCode::MissingField;
+            assert err.path.view() == "tool_name";
+        }
+    }
+
+    // Nested wrong type reports dot-joined path `inner.count`.
+    match decode_from_str::[_TestOuter]("{\"labels\":{},\"inner\":{\"count\":\"nope\"}}") {
+        result::Result::Ok(_) => { assert false; }
+        result::Result::Err(err) => {
+            assert err.code == codec::DecodeErrorCode::UnexpectedType;
+            assert err.path.view() == "inner.count";
+        }
     }
 }

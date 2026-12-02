@@ -2,6 +2,7 @@
 name    = "objc"
 version = "0.0.0"
 edition = "2026"
+license = "MIT"
 
 # objc — shared Objective-C runtime for C+ (msgSend, bridge, synthesis).
 # Foundation + libobjc. See docs/.

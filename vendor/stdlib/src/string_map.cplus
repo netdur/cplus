@@ -52,6 +52,7 @@ extern fn free(p: *u8);
 extern fn memcpy(dest: *u8, src: *u8, n: usize) -> *u8;
 extern fn memset(b: *u8, c: i32, len: usize) -> *u8;
 
+#[lang("string_map")]
 struct StringMap[V] {
     _keys: *text::Text,
     _vals: *V,

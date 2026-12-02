@@ -32648,3 +32648,400 @@ fn a_wrong_label_on_a_str_method_reached_from_text_is_still_an_error() {
     assert!(!out.contains("E1002"), "the specific error, not `no parameter list`: {out}");
     assert!(out.contains("error["), "{out}");
 }
+
+// ---- memory-model audit regressions (M1-M10, L1-L7, C1-C5) -------------------
+
+#[test]
+fn memory_model_audit_runtime_drop_counts() {
+    // M1: self-assignment `b = b` is a no-op (no drop-then-copy-back double-free).
+    let out = compile_and_run_src(
+        "audit_m1_self_assign",
+        "static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) { DROPS = DROPS + 1; } }\n\
+         fn main() -> i32 {\n\
+             { var b: Owned = Owned { n: 7 }; b = b; let b2: Owned = b; }\n\
+             return DROPS;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(1), "M1 self-assign must drop once");
+
+    // L1: overwriting a `ref` param / `ref this` drops the previous value.
+    let out = compile_and_run_src(
+        "audit_l1_ref_overwrite",
+        "static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) { DROPS = DROPS + 1; } }\n\
+         fn replace(ref x: Owned, take v: Owned) { x = v; }\n\
+         fn main() -> i32 {\n\
+             { var b: Owned = Owned { n: 1 }; replace(b, Owned { n: 2 }); }\n\
+             return DROPS;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(2), "L1 ref overwrite must drop old and new");
+
+    // L2: trivial block statement `{ b };` drops the moved binding once.
+    let out = compile_and_run_src(
+        "audit_l2_trivial_block",
+        "static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) { DROPS = DROPS + 1; } }\n\
+         fn main() -> i32 {\n\
+             { let b: Owned = Owned { n: 1 }; { b }; }\n\
+             return DROPS;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(1), "L2 trivial block stmt must drop once");
+
+    // L3: loop body tails and C-style `for` updates drop discarded Drop rvalues.
+    let out = compile_and_run_src(
+        "audit_l3_loop_tails",
+        "static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) { DROPS = DROPS + 1; } }\n\
+         fn mk(n: i32) -> Owned { return Owned { n: n }; }\n\
+         fn main() -> i32 {\n\
+             var i: i32 = 0;\n\
+             while i < 2 { i = i + 1; mk(i) }\n\
+             for (var j: i32 = 0; j < 2; j = j + 1, mk(j)) { }\n\
+             for k in 0..1 { mk(k) }\n\
+             return DROPS;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(5), "L3 loop tails + for update must drop all 5");
+
+    // L4: `break` / `continue` drain enclosing expression temp scopes.
+    let out = compile_and_run_src(
+        "audit_l4_break_temp",
+        "static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) { DROPS = DROPS + 1; } }\n\
+         fn mk() -> Owned { return Owned { n: 1 }; }\n\
+         fn peek(o: Owned) -> i32 { return o.n; }\n\
+         fn main() -> i32 {\n\
+             loop {\n\
+                 match peek(mk()) {\n\
+                     1 => { break; }\n\
+                     _ => { }\n\
+                 }\n\
+             }\n\
+             return DROPS;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(1), "L4 break must drain temp scope");
+
+    // L5: value-passed borrowed Drop temporaries (enum arg, enum receiver, fn-ptr arg).
+    let out = compile_and_run_src(
+        "audit_l5_value_temps",
+        "static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) { DROPS = DROPS + 1; } }\n\
+         enum Boxed { V(Owned), Empty }\n\
+         impl Boxed { fn tag(this) -> i32 { return 1; } }\n\
+         fn mk_e() -> Boxed { return Boxed::V(Owned { n: 1 }); }\n\
+         fn use_e(e: Boxed) -> i32 { return 1; }\n\
+         fn main() -> i32 {\n\
+             let fp: fn(Boxed) -> i32 = use_e;\n\
+             let _ = use_e(mk_e());\n\
+             let _ = mk_e().tag();\n\
+             let _ = fp(mk_e());\n\
+             return DROPS;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(3), "L5 value-passed temps must drop all 3");
+
+    // L7: `(*p).arr[0] = v` drops the overwritten element.
+    let out = compile_and_run_src(
+        "audit_l7_deref_array_overwrite",
+        "static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) { DROPS = DROPS + 1; } }\n\
+         struct Holder { arr: [Owned; 1] }\n\
+         fn main() -> i32 {\n\
+             {\n\
+                 var h: Holder = Holder { arr: [Owned { n: 1 }] };\n\
+                 let p: *Holder = #addr_of(h);\n\
+                 (*p).arr[0] = Owned { n: 2 };\n\
+             }\n\
+             return DROPS;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(2), "L7 (*p).arr[0] = v must drop old and new");
+
+    // M7 (runtime positive): mutable local shadowing a static mutates only the local.
+    let out = compile_and_run_src(
+        "audit_m7_shadow_mut_local",
+        "static X: i32 = 1;\n\
+         fn bump(ref n: i32) { n = 42; }\n\
+         fn read_global() -> i32 { return X; }\n\
+         fn main() -> i32 {\n\
+             var X: i32 = 10;\n\
+             bump(X);\n\
+             if X != 42 { return 2; }\n\
+             if read_global() != 1 { return 3; }\n\
+             return 0;\n\
+         }\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "M7 mutable shadow local must not corrupt static");
+}
+
+#[test]
+fn memory_model_audit_compile_time_safety_rejections() {
+    // M2: LetDestructure on borrowed param must emit E0337.
+    let (ok, text) = try_compile_src(
+        "audit_m2_destructure_borrowed",
+        "struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) {} }\n\
+         struct Wrap { b: Owned }\n\
+         fn steal(w: Wrap) { let Wrap { b } = w; }\n\
+         fn main() -> i32 { return 0; }\n",
+    );
+    assert!(!ok && text.contains("E0337"), "M2 expected E0337: {text}");
+
+    // M5: C-style `for` init binding moved in body must emit E0335.
+    let (ok, text) = try_compile_src(
+        "audit_m5_cstyle_for_move",
+        "struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) {} }\n\
+         fn eat(take o: Owned) {}\n\
+         fn main() -> i32 {\n\
+             var i: i32 = 0;\n\
+             for (let b: Owned = Owned { n: 1 }; i < 2; i = i + 1) { eat(b); }\n\
+             return 0;\n\
+         }\n",
+    );
+    assert!(!ok && text.contains("E0335"), "M5 expected E0335: {text}");
+
+    // M5/B3: moving before `continue` in a loop must emit E0335.
+    let (ok, text) = try_compile_src(
+        "audit_continue_move",
+        "struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) {} }\n\
+         fn eat(take o: Owned) {}\n\
+         fn main() -> i32 {\n\
+             let b: Owned = Owned { n: 1 };\n\
+             var i: i32 = 0;\n\
+             while i < 2 {\n\
+                 i = i + 1;\n\
+                 if i == 1 { eat(b); continue; }\n\
+             }\n\
+             return 0;\n\
+         }\n",
+    );
+    assert!(!ok && text.contains("E0335"), "continue-move expected E0335: {text}");
+
+    // M6: assigning to static moves the RHS; reusing RHS must emit E0335.
+    let (ok, text) = try_compile_src(
+        "audit_m6_static_move",
+        "struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) {} }\n\
+         static S: Owned = Owned { n: 0 };\n\
+         fn main() -> i32 {\n\
+             let b: Owned = Owned { n: 1 };\n\
+             S = b;\n\
+             let b2: Owned = b;\n\
+             return 0;\n\
+         }\n",
+    );
+    assert!(!ok && text.contains("E0335"), "M6 expected E0335: {text}");
+
+    // M7: immutable local shadowing static cannot be passed as `ref` (E0328).
+    let (ok, text) = try_compile_src(
+        "audit_m7_shadow_imm_local",
+        "static x: i32 = 1;\n\
+         fn bump(ref n: i32) { n = 42; }\n\
+         fn main() -> i32 { let x: i32 = 10; bump(x); return 0; }\n",
+    );
+    assert!(!ok && text.contains("E0328"), "M7 expected E0328: {text}");
+
+    // M8: read-only slice element cannot be passed as `ref` (E0328).
+    let (ok, text) = try_compile_src(
+        "audit_m8_slice_ref",
+        "fn clobber(ref x: i32) { x = 99; }\n\
+         fn take_slice(s_in: i32[]) -> i32 {\n\
+             var s: i32[] = s_in;\n\
+             clobber(s[0]);\n\
+             return s_in[0];\n\
+         }\n\
+         fn main() -> i32 { return 0; }\n",
+    );
+    assert!(!ok && text.contains("E0328"), "M8 expected E0328: {text}");
+
+    // M9: `return` inside `defer` is rejected with E0353 (not a compiler stack overflow).
+    let (ok, text) = try_compile_src(
+        "audit_m9_defer_return",
+        "fn main() -> i32 { defer { return 0; }; return 1; }\n",
+    );
+    assert!(!ok && text.contains("E0353"), "M9 defer return expected E0353: {text}");
+
+    // M9: use-after-move inside `defer` is rejected with E0335.
+    let (ok, text) = try_compile_src(
+        "audit_m9_defer_uam",
+        "struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) {} }\n\
+         fn peek(o: Owned) -> i32 { return o.n; }\n\
+         fn eat(take o: Owned) {}\n\
+         fn main() -> i32 {\n\
+             let o: Owned = Owned { n: 1 };\n\
+             defer { let _ = peek(o); };\n\
+             eat(o);\n\
+             return 0;\n\
+         }\n",
+    );
+    assert!(!ok && text.contains("E0335"), "M9 defer UAM expected E0335: {text}");
+
+    // C1: generic wrapper cannot launder non-Send type into `U: Send` (E0502).
+    let (ok, text) = try_compile_src(
+        "audit_c1_send_launder",
+        "struct NotSend { opaque p: *u8 }\n\
+         fn require_send[U: Send](take u: U) {}\n\
+         fn launder[T](take x: T) { require_send(x); }\n\
+         fn main() -> i32 { launder(NotSend { p: 0 as *u8 }); return 0; }\n",
+    );
+    assert!(!ok && text.contains("E0502"), "C1 expected E0502: {text}");
+
+    // C2: slice of non-Sync element is neither Send nor Sync (E0502).
+    let (ok, text) = try_compile_src(
+        "audit_c2_slice_send",
+        "struct NotSync { opaque p: *u8 }\n\
+         fn require_send[U: Send](u: U) {}\n\
+         fn check(s: NotSync[]) { require_send(s); }\n\
+         fn main() -> i32 { return 0; }\n",
+    );
+    assert!(!ok && text.contains("E0502"), "C2 expected E0502: {text}");
+
+    // C3: invalid atomic load/store orderings are rejected by the frontend (not clang).
+    let (ok, text) = try_compile_src(
+        "audit_c3_atomic_load_release",
+        "fn main() -> i32 {\n\
+             var x: i32 = 0;\n\
+             let _ = #atomic_load_release(#addr_of(x));\n\
+             return 0;\n\
+         }\n",
+    );
+    assert!(!ok && !text.contains("clang"), "C3 load_release must be rejected before clang: {text}");
+
+    let (ok, text) = try_compile_src(
+        "audit_c3_atomic_store_acquire",
+        "fn main() -> i32 {\n\
+             var x: i32 = 0;\n\
+             #atomic_store_acquire(#addr_of(x), 1);\n\
+             return 0;\n\
+         }\n",
+    );
+    assert!(!ok && !text.contains("clang"), "C3 store_acquire must be rejected before clang: {text}");
+}
+
+#[test]
+fn memory_model_audit_coroutines_drop_and_safety() {
+    // L6 + M10: `async fn(take o)`, `async` method `take this`, and early `return`
+    // inside `for x in gen()` all drop their owned values exactly once.
+    let (ok, out) = build_and_run_stdlib_project(
+        "audit_coro_drops",
+        "import \"stdlib/future\" as future;\n\
+         import \"stdlib/iterator\" as iterator;\n\
+         static DROPS: i32 = 0;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned {\n\
+             fn drop(ref this) { DROPS = DROPS + 1; }\n\
+             async fn finish(take this) -> i32 { return this.n; }\n\
+         }\n\
+         async fn consume(take o: Owned) -> i32 { return o.n; }\n\
+         gen fn produce() -> i32 {\n\
+             let held: Owned = Owned { n: 9 };\n\
+             yield held.n;\n\
+             yield 2;\n\
+         }\n\
+         fn early_exit() -> i32 {\n\
+             for x in produce() {\n\
+                 return x;\n\
+             }\n\
+             return 0;\n\
+         }\n\
+         fn main() -> i32 {\n\
+             let a: i32 = consume(Owned { n: 1 }).wait();\n\
+             let b: i32 = Owned { n: 2 }.finish().wait();\n\
+             let c: i32 = early_exit();\n\
+             if a != 1 || b != 2 || c != 9 { return 1; }\n\
+             if DROPS != 3 { return 2; }\n\
+             return 0;\n\
+         }\n",
+    );
+    assert!(ok, "coroutine drops must build and exit 0 (3 exact drops): {out}");
+
+    // M4: double `await f` is rejected with E0335.
+    let (ok, out) = try_build_stdlib_project(
+        "audit_m4_double_await",
+        "import \"stdlib/future\" as future;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) {} }\n\
+         async fn mk() -> Owned { return Owned { n: 7 }; }\n\
+         async fn bad() -> i32 {\n\
+             let f: future::Future[Owned] = mk();\n\
+             let _a: Owned = await f;\n\
+             let _b: Owned = await f;\n\
+             return 0;\n\
+         }\n\
+         fn main() -> i32 { return bad().wait(); }\n",
+    );
+    assert!(!ok && out.contains("E0335"), "M4 double await expected E0335: {out}");
+
+    // M3: `yield w.b` partial move out of Drop struct is rejected with E0509.
+    let (ok, out) = try_build_stdlib_project(
+        "audit_m3_yield_partial",
+        "import \"stdlib/iterator\" as iterator;\n\
+         struct Owned { n: i32 }\n\
+         impl Owned { fn drop(ref this) {} }\n\
+         struct Wrap { b: Owned }\n\
+         gen fn bad() -> Owned {\n\
+             let w: Wrap = Wrap { b: Owned { n: 1 } };\n\
+             yield w.b;\n\
+         }\n\
+         fn main() -> i32 { return 0; }\n",
+    );
+    assert!(!ok && out.contains("E0509"), "M3 yield partial move expected E0509: {out}");
+
+    // M10: reusing an `Iterator[T]` after `for x in it` destroyed it is rejected with E0335.
+    let (ok, out) = try_build_stdlib_project(
+        "audit_m10_double_for_iter",
+        "import \"stdlib/iterator\" as iterator;\n\
+         gen fn nums() -> i32 { yield 1; yield 2; }\n\
+         fn main() -> i32 {\n\
+             let it: iterator::Iterator[i32] = nums();\n\
+             var s: i32 = 0;\n\
+             for x in it { s = s + x; }\n\
+             for y in it { s = s + y; }\n\
+             return s;\n\
+         }\n",
+    );
+    assert!(!ok && out.contains("E0335"), "M10 double for-iter expected E0335: {out}");
+
+    // C5: returning a `gen fn` iterator or bound `Future` borrowing a local is E0513.
+    let (ok, out) = try_build_stdlib_project(
+        "audit_c5_gen_escape",
+        "import \"stdlib/iterator\" as iterator;\n\
+         import \"stdlib/text\" as text;\n\
+         gen fn chars(t: text::Text) -> i32 { yield 1; }\n\
+         fn bad() -> iterator::Iterator[i32] {\n\
+             let t: text::Text = text::from_str(\"hi\");\n\
+             let it: iterator::Iterator[i32] = chars(t);\n\
+             return it;\n\
+         }\n\
+         fn main() -> i32 { return 0; }\n",
+    );
+    assert!(!ok && out.contains("E0513"), "C5 gen escape expected E0513: {out}");
+
+    let (ok, out) = try_build_stdlib_project(
+        "audit_c5_future_local_escape",
+        "import \"stdlib/future\" as future;\n\
+         import \"stdlib/text\" as text;\n\
+         async fn show(t: text::Text) -> i32 { return 1; }\n\
+         fn bad() -> future::Future[i32] {\n\
+             let t: text::Text = text::from_str(\"hi\");\n\
+             let f: future::Future[i32] = show(t);\n\
+             return f;\n\
+         }\n\
+         fn main() -> i32 { return 0; }\n",
+    );
+    assert!(!ok && out.contains("E0513"), "C5 future local escape expected E0513: {out}");
+}

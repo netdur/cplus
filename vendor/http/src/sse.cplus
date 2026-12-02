@@ -1,0 +1,402 @@
+// http/sse.cplus — Server-Sent Events (WHATWG SSE) incremental parser + async stream.
+//
+// Works over any chunked/streaming `http::ResponseStream` (LLM token streams,
+// MCP Streamable-HTTP notifications, live dashboards). Handles arbitrary TCP
+// chunk splits, `\r\n` / `\n` / `\r` line endings, multi-line `data:`,
+// `:comment` keep-alives, `event:`, `id:`, and `retry:`.
+
+import "stdlib/text" as text;
+import "stdlib/vec" as vec;
+import "stdlib/option" as option;
+import "stdlib/result" as result;
+import "stdlib/status" as status;
+import "stdlib/str" as strx;
+import "stdlib/net" as net;
+import "stdlib/executor" as executor;
+import "stdlib/codec" as codec;
+import "./http" as http;
+
+struct SseEvent {
+    event: text::Text,
+    data: text::Text,
+    id: option::Option[text::Text],
+    retry_ms: option::Option[i64],
+}
+
+fn _parse_retry_i64(s: str) -> option::Option[i64] {
+    let n: usize = #str_len(s);
+    if n == (0 as usize) { return option::Option[i64]::None; }
+    let p: *u8 = #str_ptr(s);
+    var acc: i64 = 0 as i64;
+    var i: usize = 0 as usize;
+    while i < n {
+        let b: u8 = { *(p + i) };
+        if b < 48u8 || b > 57u8 { return option::Option[i64]::None; }
+        acc = (acc *% (10 as i64)) +% ((b -% 48u8) as i64);
+        i = i +% (1 as usize);
+    }
+    return option::Option[i64]::Some(acc);
+}
+
+// Pure incremental byte-stream SSE parser. Feed arbitrary byte slices via
+// `push_bytes`, drain ready events via `next_event`, and call `finish` at EOF.
+struct SseParser {
+    _line: vec::Vec[u8],
+    _saw_cr: bool,
+    _event_name: text::Text,
+    _has_event_name: bool,
+    _data: text::Text,
+    _has_data: bool,
+    _last_id: option::Option[text::Text],
+    _retry_ms: option::Option[i64],
+    _ready: vec::Vec[SseEvent],
+    _head: usize,
+}
+
+impl SseParser {
+    fn new() -> SseParser {
+        return SseParser {
+            _line: vec::new::[u8](),
+            _saw_cr: false,
+            _event_name: text::new(),
+            _has_event_name: false,
+            _data: text::new(),
+            _has_data: false,
+            _last_id: option::Option[text::Text]::None,
+            _retry_ms: option::Option[i64]::None,
+            _ready: vec::new::[SseEvent](),
+            _head: 0 as usize,
+        };
+    }
+
+    fn last_event_id(this) -> option::Option[text::Text] {
+        return match this._last_id {
+            option::Option::Some(t) => option::Option[text::Text]::Some(t.clone()),
+            option::Option::None => option::Option[text::Text]::None,
+        };
+    }
+
+    fn _dispatch(ref this) {
+        if !this._has_data {
+            this._event_name = text::new();
+            this._has_event_name = false;
+            return;
+        }
+        let ev_name: text::Text = if this._has_event_name {
+            this._event_name.clone()
+        } else {
+            text::from_str("message")
+        };
+        let ev_data: text::Text = this._data.clone();
+        let ev_id: option::Option[text::Text] = this.last_event_id();
+        let ev_retry: option::Option[i64] = this._retry_ms;
+        let _a: status::Status = this._ready.append(SseEvent {
+            event: ev_name,
+            data: ev_data,
+            id: ev_id,
+            retry_ms: ev_retry,
+        });
+        this._event_name = text::new();
+        this._has_event_name = false;
+        this._data = text::new();
+        this._has_data = false;
+    }
+
+    fn _process_line(ref this) {
+        if this._line.is_empty() {
+            this._dispatch();
+            return;
+        }
+        let line_owned: text::Text = text::from_str(this._line.as_byte_view());
+        let line: str = line_owned.view();
+        let n: usize = #str_len(line);
+        let p: *u8 = #str_ptr(line);
+        if { *p } == 58u8 {
+            // Comment line (`:keep-alive`): ignore per spec.
+            return;
+        }
+        var colon: usize = 0 as usize;
+        while colon < n && { *(p + colon) } != 58u8 {
+            colon = colon +% (1 as usize);
+        }
+        let field: str = { #str_from_raw_parts(p, colon) };
+        var val_start: usize = colon;
+        if colon < n {
+            val_start = colon +% (1 as usize);
+            // Strip at most ONE leading ASCII space after ':'.
+            if val_start < n && { *(p + val_start) } == 32u8 {
+                val_start = val_start +% (1 as usize);
+            }
+        }
+        let val: str = if val_start < n {
+            { #str_from_raw_parts(p + val_start, n -% val_start) }
+        } else {
+            ""
+        };
+
+        if field == "data" {
+            if this._has_data {
+                let _nl: status::Status = this._data.append("\n");
+            }
+            let _a: status::Status = this._data.append(val);
+            this._has_data = true;
+        } else if field == "event" {
+            this._event_name = text::from_str(val);
+            this._has_event_name = true;
+        } else if field == "id" {
+            if !val.contains("\0") {
+                this._last_id = option::Option[text::Text]::Some(text::from_str(val));
+            }
+        } else if field == "retry" {
+            match _parse_retry_i64(val) {
+                option::Option::Some(ms) => {
+                    this._retry_ms = option::Option[i64]::Some(ms);
+                }
+                option::Option::None => {}
+            }
+        }
+    }
+
+    fn push_bytes(ref this, bytes: u8[]) {
+        let n: usize = #slice_len(bytes);
+        let p: *u8 = { #slice_ptr(bytes) };
+        var i: usize = 0 as usize;
+        while i < n {
+            let b: u8 = { *(p + i) };
+            if b == 10u8 { // '\n'
+                if this._saw_cr {
+                    // '\r\n' pair: line was already flushed on '\r'.
+                    this._saw_cr = false;
+                } else {
+                    this._process_line();
+                    this._line.remove_all();
+                }
+            } else if b == 13u8 { // '\r'
+                this._process_line();
+                this._line.remove_all();
+                this._saw_cr = true;
+            } else {
+                this._saw_cr = false;
+                let _a: status::Status = this._line.append(b);
+            }
+            i = i +% (1 as usize);
+        }
+    }
+
+    fn push_str(ref this, s: str) {
+        this.push_bytes({ #slice_from_raw_parts(#str_ptr(s), #str_len(s)) });
+    }
+
+    // Flush any pending line / buffered event at stream EOF.
+    fn finish(ref this) {
+        if !this._line.is_empty() {
+            this._process_line();
+            this._line.remove_all();
+        }
+        this._dispatch();
+    }
+
+    fn next_event(ref this) -> option::Option[SseEvent] {
+        if this._head >= this._ready.count() {
+            if this._head > (0 as usize) {
+                this._ready.remove_all();
+                this._head = 0 as usize;
+            }
+            return option::Option[SseEvent]::None;
+        }
+        let idx: usize = this._head;
+        this._head = this._head +% (1 as usize);
+        guard let option::Option::Some(ev) = this._ready.at_ptr(idx) else {
+            return option::Option[SseEvent]::None;
+        };
+        let cloned_id: option::Option[text::Text] = match (*ev).id {
+            option::Option::Some(t) => option::Option[text::Text]::Some(t.clone()),
+            option::Option::None => option::Option[text::Text]::None,
+        };
+        return option::Option[SseEvent]::Some(SseEvent {
+            event: { (*ev).event.clone() },
+            data: { (*ev).data.clone() },
+            id: cloned_id,
+            retry_ms: (*ev).retry_ms,
+        });
+    }
+}
+
+// Async Server-Sent Events stream layered over `http::ResponseStream`.
+struct SseStream {
+    _stream: http::ResponseStream,
+    _parser: SseParser,
+    _eof: bool,
+}
+
+impl SseStream {
+    fn from(take stream: http::ResponseStream) -> SseStream {
+        return SseStream {
+            _stream: stream,
+            _parser: SseParser::new(),
+            _eof: false,
+        };
+    }
+
+    fn head(this) -> http::ResponseHead {
+        return this._stream.head();
+    }
+
+    fn last_event_id(this) -> option::Option[text::Text] {
+        return this._parser.last_event_id();
+    }
+
+    async fn next_event(ref this) -> result::Result[option::Option[SseEvent], http::Error] {
+        loop {
+            match this._parser.next_event() {
+                option::Option::Some(ev) => {
+                    return result::Result[option::Option[SseEvent], http::Error]::Ok(
+                        option::Option[SseEvent]::Some(ev)
+                    );
+                }
+                option::Option::None => {}
+            }
+            if this._eof {
+                return result::Result[option::Option[SseEvent], http::Error]::Ok(
+                    option::Option[SseEvent]::None
+                );
+            }
+            guard let result::Result::Ok(opt_chunk) = await this._stream.next_chunk()
+                else result::Result::Err(e) {
+                return result::Result[option::Option[SseEvent], http::Error]::Err(e);
+            };
+            match opt_chunk {
+                option::Option::Some(chunk) => {
+                    this._parser.push_bytes(chunk.as_slice());
+                }
+                option::Option::None => {
+                    this._eof = true;
+                    this._parser.finish();
+                }
+            }
+        }
+        return result::Result[option::Option[SseEvent], http::Error]::Ok(
+            option::Option[SseEvent]::None
+        );
+    }
+}
+
+// ---- Offline SSE Parser Tests ----
+
+#[test]
+fn sse_parser_handles_multiline_comments_crlf_and_byte_by_byte_splits() {
+    let raw: str = ": keep-alive\r\nevent: token\r\nid: 42\r\nretry: 1500\r\ndata: hello\r\ndata: world\r\n\r\ndata: second\n\n";
+    var parser: SseParser = SseParser::new();
+    let n: usize = #str_len(raw);
+    let p: *u8 = #str_ptr(raw);
+    // Feed 1 byte at a time to stress CRLF & UTF-8 split boundaries.
+    var i: usize = 0 as usize;
+    while i < n {
+        let one: u8[] = { #slice_from_raw_parts(p + i, 1 as usize) };
+        parser.push_bytes(one);
+        i = i +% (1 as usize);
+    }
+    parser.finish();
+
+    guard let option::Option::Some(e1) = parser.next_event() else {
+        assert false;
+        return;
+    };
+    assert e1.event.equals("token");
+    assert e1.data.equals("hello\nworld");
+    match e1.id {
+        option::Option::Some(id) => { assert id.equals("42"); }
+        option::Option::None => { assert false; }
+    }
+    match e1.retry_ms {
+        option::Option::Some(ms) => { assert ms == (1500 as i64); }
+        option::Option::None => { assert false; }
+    }
+
+    guard let option::Option::Some(e2) = parser.next_event() else {
+        assert false;
+        return;
+    };
+    assert e2.event.equals("message");
+    assert e2.data.equals("second");
+
+    match parser.next_event() {
+        option::Option::Some(_) => { assert false; }
+        option::Option::None => {}
+    }
+}
+
+struct _TestSseMsg {
+    text: text::Text,
+    seq: i64,
+}
+impl _TestSseMsg: codec::Encode {}
+impl _TestSseMsg: codec::Decode {}
+
+async fn _fake_chunked_sse_server(take srv0: net::TcpListener) -> bool {
+    var srv: net::TcpListener = srv0;
+    guard let result::Result::Ok(c0) = await srv.accept_stream_async() else { return false; };
+    var conn: net::TcpStream = c0;
+    var req_buf: vec::Vec[u8] = vec::new::[u8]();
+    let _r: result::Result[usize, result::IoError] = await conn.read_into_async(req_buf, 1024 as usize);
+    let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n28\r\nevent: delta\ndata: {\"text\":\"hi\",\"seq\":1}\r\n1d\r\n\n\nevent: delta\ndata: {\"text\":\r\n10\r\n\"bye\",\"seq\":2}\n\n\r\n0\r\n\r\n";
+    let resp_slice: u8[] = { #slice_from_raw_parts(#str_ptr(resp), #str_len(resp)) };
+    let _w: result::Result[usize, result::IoError] = await conn.write_slice_async(resp_slice);
+    return true;
+}
+
+#[test]
+async fn open_stream_and_sse_stream_decode_chunked_events_over_loopback() {
+    guard let result::Result::Ok(l) = net::TcpListener::bind("127.0.0.1", 0 as u16) else {
+        assert false;
+        return;
+    };
+    let port: u16 = l.local_port();
+    var ts: executor::TaskSet[bool] = executor::TaskSet[bool]::new();
+    let _p: status::Status = ts.push(_fake_chunked_sse_server(l));
+
+    let url_t: text::Text = "http://127.0.0.1:${port}/events";
+
+    var req: http::Request = http::Request::new(url_t.view(), method: http::Method::Post);
+    let _sj: status::Status = req.set_json::[_TestSseMsg](_TestSseMsg { text: "go".to_text(), seq: 0 as i64 });
+
+    guard let result::Result::Ok(stream) = await http::open_stream(req) else {
+        assert false;
+        return;
+    };
+    assert stream.status() == 200;
+    var sse: SseStream = SseStream::from(stream);
+
+    guard let result::Result::Ok(opt1) = await sse.next_event() else {
+        assert false;
+        return;
+    };
+    guard let option::Option::Some(ev1) = opt1 else {
+        assert false;
+        return;
+    };
+    assert ev1.event.equals("delta");
+    assert ev1.data.contains("\"hi\"");
+
+    guard let result::Result::Ok(opt2) = await sse.next_event() else {
+        assert false;
+        return;
+    };
+    guard let option::Option::Some(ev2) = opt2 else {
+        assert false;
+        return;
+    };
+    assert ev2.event.equals("delta");
+    assert ev2.data.contains("\"bye\"");
+
+    guard let result::Result::Ok(opt3) = await sse.next_event() else {
+        assert false;
+        return;
+    };
+    match opt3 {
+        option::Option::Some(_) => { assert false; }
+        option::Option::None => {}
+    }
+
+    let _srv_done: option::Option[bool] = await ts.next();
+}

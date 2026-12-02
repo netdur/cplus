@@ -2,6 +2,7 @@
 name    = "agent_gtk"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # The GTK 4 backend for the agent surface — the Linux/BSD counterpart to
 # `vendor/agent_appkit` (AppKit) and `vendor/agent_win32` (Win32). Walks a live

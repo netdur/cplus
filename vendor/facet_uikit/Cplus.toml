@@ -2,6 +2,7 @@
 name    = "facet_uikit"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # facet_uikit — facet's UIKit backend, the iOS counterpart of facet_appkit.
 #

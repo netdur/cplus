@@ -2,6 +2,7 @@
 name    = "events"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # events — typed signals and a string-keyed event bus.
 #

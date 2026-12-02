@@ -8,11 +8,25 @@
 //! `[build]`, `[profile]`, platform `entry` keys, …) is ignored — building
 //! packages is `cpc build`'s job, not this tool's.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Optional `[policy]` section in `Cplus.toml` (or standalone `cplus-deny.toml`),
+/// enforced by `cpc pm audit` / `cpc pm check-policy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PolicyConfig {
+    #[serde(default, rename = "allow-licenses")]
+    pub allow_licenses: Vec<String>,
+    #[serde(default, rename = "deny-missing-license")]
+    pub deny_missing_license: bool,
+    #[serde(default, rename = "deny-unpinned-remote")]
+    pub deny_unpinned_remote: bool,
+    #[serde(default, rename = "deny-version-conflicts")]
+    pub deny_version_conflicts: bool,
+}
 
 /// The manifest filename, shared with `cpc init` / `cpc build`.
 pub const MANIFEST_NAME: &str = "Cplus.toml";
@@ -28,6 +42,10 @@ pub const PLATFORMS: [&str; 7] = [
 pub struct Manifest {
     pub name: String,
     pub version: String,
+    /// Optional SPDX license expression (`[package] license = "MIT"`).
+    pub license: Option<String>,
+    /// Optional `[policy]` rules for `cpc pm audit` / `check-policy`.
+    pub policy: Option<PolicyConfig>,
     /// `[dependencies]` plus every `[<platform>.dependencies]` section,
     /// merged: package name → raw spec string. The string is a git tree-URL
     /// (`…/tree/<ref>/<subpath>@<version>`) for a pinned dependency, or a
@@ -233,6 +251,8 @@ impl Manifest {
         Ok(Self {
             name: raw.package.name,
             version: raw.package.version,
+            license: raw.package.license,
+            policy: raw.policy,
             deps,
             maven,
             root,
@@ -253,6 +273,8 @@ fn manifest_root(path: &Path) -> Result<PathBuf, ManifestError> {
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     package: RawPackage,
+    #[serde(default)]
+    policy: Option<PolicyConfig>,
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
     // `[<platform>.dependencies]` sections — one field per platform the
@@ -292,6 +314,8 @@ struct RawPlatformSection {
 struct RawPackage {
     name: String,
     version: String,
+    #[serde(default)]
+    license: Option<String>,
 }
 
 impl fmt::Display for ManifestError {

@@ -1,0 +1,439 @@
+// stdlib/codec.cplus — format-agnostic serialization, deserialization, and
+// structural schema protocol (the narrow waist for `json`, `sqlite`, `mcp`,
+// and user packages).
+//
+// C+ interfaces are non-generic and statically monomorphized, so formats plug
+// in through vtable-backed concrete handles (`Encoder`, `Decoder`,
+// `SchemaBuilder`), while user types implement `Encode`, `Decode`, and
+// `Schema` — either manually or via compiler-synthesized empty impls:
+//
+//     struct Item {
+//         #[rename("item_id")]
+//         id: i64,
+//         name: text::Text,
+//         note: option::Option[text::Text],
+//     }
+//     impl Item: codec::Encode {}
+//     impl Item: codec::Decode {}
+//     impl Item: codec::Schema {}
+
+import "./option" as option;
+import "./result" as result;
+import "./status" as status;
+import "./text" as text;
+import "./str" as _;
+
+// ───────────────────── error & schema vocabulary ─────────────────────
+
+enum DecodeErrorCode {
+    UnexpectedType,
+    MissingField,
+    UnknownVariant,
+    InvalidValue,
+    Overflow,
+    Syntax,
+}
+
+struct DecodeError {
+    code: DecodeErrorCode,
+    path: text::Text,
+    message: text::Text,
+}
+
+impl DecodeError {
+    fn new(code: DecodeErrorCode, message: str, path: str = "") -> DecodeError {
+        return DecodeError {
+            code: code,
+            path: path.to_text(),
+            message: message.to_text(),
+        };
+    }
+
+    // Prepend a field or index segment onto `path` as an error unwinds through
+    // nested structs, enums, or sequences (e.g. `"items"` + `"[2].name"`).
+    fn with_path(take this, segment: str) -> DecodeError {
+        var next_path: text::Text = segment.to_text();
+        if !this.path.is_empty() {
+            if !this.path.has_prefix("[") {
+                let _d: status::Status = next_path.append(".");
+            }
+            let _a: status::Status = next_path.append(this.path.view());
+        }
+        return DecodeError {
+            code: this.code,
+            path: next_path,
+            message: this.message.clone(),
+        };
+    }
+}
+
+enum SchemaPrimitive {
+    Null,
+    Bool,
+    Integer,
+    Number,
+    String,
+}
+
+// ───────────────────── Encoder (format-agnostic sink) ─────────────────────
+
+struct EncoderVtable {
+    write_null: fn(*u8) -> status::Status,
+    write_bool: fn(*u8, bool) -> status::Status,
+    write_i64: fn(*u8, i64) -> status::Status,
+    write_u64: fn(*u8, u64) -> status::Status,
+    write_f64: fn(*u8, f64) -> status::Status,
+    write_str: fn(*u8, str) -> status::Status,
+    begin_seq: fn(*u8, usize) -> status::Status,
+    end_seq: fn(*u8) -> status::Status,
+    begin_map: fn(*u8, usize) -> status::Status,
+    write_key: fn(*u8, str) -> status::Status,
+    end_map: fn(*u8) -> status::Status,
+}
+
+struct Encoder {
+    opaque _vt: *EncoderVtable,
+    opaque _ctx: *u8,
+}
+
+impl Encoder {
+    fn from_vtable(vt: *EncoderVtable, ctx: *u8) -> Encoder {
+        return Encoder { _vt: vt, _ctx: ctx };
+    }
+
+    fn write_null(ref this) -> status::Status {
+        let f: fn(*u8) -> status::Status = { (*this._vt).write_null };
+        return f(this._ctx);
+    }
+
+    fn write_bool(ref this, value: bool) -> status::Status {
+        let f: fn(*u8, bool) -> status::Status = { (*this._vt).write_bool };
+        return f(this._ctx, value);
+    }
+
+    fn write_i64(ref this, value: i64) -> status::Status {
+        let f: fn(*u8, i64) -> status::Status = { (*this._vt).write_i64 };
+        return f(this._ctx, value);
+    }
+
+    fn write_u64(ref this, value: u64) -> status::Status {
+        let f: fn(*u8, u64) -> status::Status = { (*this._vt).write_u64 };
+        return f(this._ctx, value);
+    }
+
+    fn write_f64(ref this, value: f64) -> status::Status {
+        let f: fn(*u8, f64) -> status::Status = { (*this._vt).write_f64 };
+        return f(this._ctx, value);
+    }
+
+    fn write_str(ref this, value: str) -> status::Status {
+        let f: fn(*u8, str) -> status::Status = { (*this._vt).write_str };
+        return f(this._ctx, value);
+    }
+
+    fn begin_seq(ref this, count: usize) -> status::Status {
+        let f: fn(*u8, usize) -> status::Status = { (*this._vt).begin_seq };
+        return f(this._ctx, count);
+    }
+
+    fn end_seq(ref this) -> status::Status {
+        let f: fn(*u8) -> status::Status = { (*this._vt).end_seq };
+        return f(this._ctx);
+    }
+
+    fn begin_map(ref this, count: usize) -> status::Status {
+        let f: fn(*u8, usize) -> status::Status = { (*this._vt).begin_map };
+        return f(this._ctx, count);
+    }
+
+    fn write_key(ref this, key: str) -> status::Status {
+        let f: fn(*u8, str) -> status::Status = { (*this._vt).write_key };
+        return f(this._ctx, key);
+    }
+
+    fn end_map(ref this) -> status::Status {
+        let f: fn(*u8) -> status::Status = { (*this._vt).end_map };
+        return f(this._ctx);
+    }
+}
+
+// ───────────────────── Decoder (format-agnostic source) ─────────────────────
+
+struct DecoderVtable {
+    is_null: fn(*u8) -> bool,
+    is_str: fn(*u8) -> bool,
+    read_null: fn(*u8) -> result::Result[bool, DecodeError],
+    read_bool: fn(*u8) -> result::Result[bool, DecodeError],
+    read_i64: fn(*u8) -> result::Result[i64, DecodeError],
+    read_u64: fn(*u8) -> result::Result[u64, DecodeError],
+    read_f64: fn(*u8) -> result::Result[f64, DecodeError],
+    read_text: fn(*u8) -> result::Result[text::Text, DecodeError],
+    begin_seq: fn(*u8) -> result::Result[bool, DecodeError],
+    has_next_seq: fn(*u8) -> bool,
+    end_seq: fn(*u8) -> result::Result[bool, DecodeError],
+    begin_map: fn(*u8) -> result::Result[bool, DecodeError],
+    next_key: fn(*u8) -> result::Result[option::Option[text::Text], DecodeError],
+    skip_value: fn(*u8) -> result::Result[bool, DecodeError],
+    end_map: fn(*u8) -> result::Result[bool, DecodeError],
+}
+
+struct Decoder {
+    opaque _vt: *DecoderVtable,
+    opaque _ctx: *u8,
+}
+
+impl Decoder {
+    fn from_vtable(vt: *DecoderVtable, ctx: *u8) -> Decoder {
+        return Decoder { _vt: vt, _ctx: ctx };
+    }
+
+    fn is_null(ref this) -> bool {
+        let f: fn(*u8) -> bool = { (*this._vt).is_null };
+        return f(this._ctx);
+    }
+
+    fn is_str(ref this) -> bool {
+        let f: fn(*u8) -> bool = { (*this._vt).is_str };
+        return f(this._ctx);
+    }
+
+    fn read_null(ref this) -> result::Result[bool, DecodeError] {
+        let f: fn(*u8) -> result::Result[bool, DecodeError] = { (*this._vt).read_null };
+        return f(this._ctx);
+    }
+
+    fn read_bool(ref this) -> result::Result[bool, DecodeError] {
+        let f: fn(*u8) -> result::Result[bool, DecodeError] = { (*this._vt).read_bool };
+        return f(this._ctx);
+    }
+
+    fn read_i64(ref this) -> result::Result[i64, DecodeError] {
+        let f: fn(*u8) -> result::Result[i64, DecodeError] = { (*this._vt).read_i64 };
+        return f(this._ctx);
+    }
+
+    fn read_u64(ref this) -> result::Result[u64, DecodeError] {
+        let f: fn(*u8) -> result::Result[u64, DecodeError] = { (*this._vt).read_u64 };
+        return f(this._ctx);
+    }
+
+    fn read_f64(ref this) -> result::Result[f64, DecodeError] {
+        let f: fn(*u8) -> result::Result[f64, DecodeError] = { (*this._vt).read_f64 };
+        return f(this._ctx);
+    }
+
+    fn read_text(ref this) -> result::Result[text::Text, DecodeError] {
+        let f: fn(*u8) -> result::Result[text::Text, DecodeError] = { (*this._vt).read_text };
+        return f(this._ctx);
+    }
+
+    fn begin_seq(ref this) -> result::Result[bool, DecodeError] {
+        let f: fn(*u8) -> result::Result[bool, DecodeError] = { (*this._vt).begin_seq };
+        return f(this._ctx);
+    }
+
+    fn has_next_seq(ref this) -> bool {
+        let f: fn(*u8) -> bool = { (*this._vt).has_next_seq };
+        return f(this._ctx);
+    }
+
+    fn end_seq(ref this) -> result::Result[bool, DecodeError] {
+        let f: fn(*u8) -> result::Result[bool, DecodeError] = { (*this._vt).end_seq };
+        return f(this._ctx);
+    }
+
+    fn begin_map(ref this) -> result::Result[bool, DecodeError] {
+        let f: fn(*u8) -> result::Result[bool, DecodeError] = { (*this._vt).begin_map };
+        return f(this._ctx);
+    }
+
+    fn next_key(ref this) -> result::Result[option::Option[text::Text], DecodeError] {
+        let f: fn(*u8) -> result::Result[option::Option[text::Text], DecodeError] = {
+            (*this._vt).next_key
+        };
+        return f(this._ctx);
+    }
+
+    fn skip_value(ref this) -> result::Result[bool, DecodeError] {
+        let f: fn(*u8) -> result::Result[bool, DecodeError] = { (*this._vt).skip_value };
+        return f(this._ctx);
+    }
+
+    fn end_map(ref this) -> result::Result[bool, DecodeError] {
+        let f: fn(*u8) -> result::Result[bool, DecodeError] = { (*this._vt).end_map };
+        return f(this._ctx);
+    }
+}
+
+// ───────────────────── SchemaBuilder (structural schema sink) ─────────────────────
+
+struct SchemaVtable {
+    primitive: fn(*u8, SchemaPrimitive),
+    nullable_begin: fn(*u8),
+    nullable_end: fn(*u8),
+    array_begin: fn(*u8),
+    array_end: fn(*u8),
+    map_begin: fn(*u8),
+    map_end: fn(*u8),
+    object_begin: fn(*u8, str, str),
+    field_begin: fn(*u8, str, bool, str),
+    field_end: fn(*u8),
+    object_end: fn(*u8),
+    string_enum_begin: fn(*u8, str, str),
+    string_enum_variant: fn(*u8, str),
+    string_enum_end: fn(*u8),
+    one_of_begin: fn(*u8, str, str),
+    one_of_branch_begin: fn(*u8),
+    one_of_branch_end: fn(*u8),
+    one_of_end: fn(*u8),
+    const_string: fn(*u8, str),
+    any_value: fn(*u8),
+}
+
+struct SchemaBuilder {
+    opaque _vt: *SchemaVtable,
+    opaque _ctx: *u8,
+}
+
+impl SchemaBuilder {
+    fn from_vtable(vt: *SchemaVtable, ctx: *u8) -> SchemaBuilder {
+        return SchemaBuilder { _vt: vt, _ctx: ctx };
+    }
+
+    fn primitive(ref this, kind: SchemaPrimitive) {
+        let f: fn(*u8, SchemaPrimitive) = { (*this._vt).primitive };
+        f(this._ctx, kind);
+    }
+
+    fn nullable_begin(ref this) {
+        let f: fn(*u8) = { (*this._vt).nullable_begin };
+        f(this._ctx);
+    }
+
+    fn nullable_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).nullable_end };
+        f(this._ctx);
+    }
+
+    fn array_begin(ref this) {
+        let f: fn(*u8) = { (*this._vt).array_begin };
+        f(this._ctx);
+    }
+
+    fn array_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).array_end };
+        f(this._ctx);
+    }
+
+    fn map_begin(ref this) {
+        let f: fn(*u8) = { (*this._vt).map_begin };
+        f(this._ctx);
+    }
+
+    fn map_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).map_end };
+        f(this._ctx);
+    }
+
+    fn object_begin(ref this, name: str, description: str = "") {
+        let f: fn(*u8, str, str) = { (*this._vt).object_begin };
+        f(this._ctx, name, description);
+    }
+
+    fn field_begin(ref this, name: str, required: bool, description: str = "") {
+        let f: fn(*u8, str, bool, str) = { (*this._vt).field_begin };
+        f(this._ctx, name, required, description);
+    }
+
+    fn field_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).field_end };
+        f(this._ctx);
+    }
+
+    fn object_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).object_end };
+        f(this._ctx);
+    }
+
+    fn string_enum_begin(ref this, name: str, description: str = "") {
+        let f: fn(*u8, str, str) = { (*this._vt).string_enum_begin };
+        f(this._ctx, name, description);
+    }
+
+    fn string_enum_variant(ref this, name: str) {
+        let f: fn(*u8, str) = { (*this._vt).string_enum_variant };
+        f(this._ctx, name);
+    }
+
+    fn string_enum_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).string_enum_end };
+        f(this._ctx);
+    }
+
+    fn one_of_begin(ref this, name: str, description: str = "") {
+        let f: fn(*u8, str, str) = { (*this._vt).one_of_begin };
+        f(this._ctx, name, description);
+    }
+
+    fn one_of_branch_begin(ref this) {
+        let f: fn(*u8) = { (*this._vt).one_of_branch_begin };
+        f(this._ctx);
+    }
+
+    fn one_of_branch_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).one_of_branch_end };
+        f(this._ctx);
+    }
+
+    fn one_of_end(ref this) {
+        let f: fn(*u8) = { (*this._vt).one_of_end };
+        f(this._ctx);
+    }
+
+    fn const_string(ref this, value: str) {
+        let f: fn(*u8, str) = { (*this._vt).const_string };
+        f(this._ctx, value);
+    }
+
+    fn any_value(ref this) {
+        let f: fn(*u8) = { (*this._vt).any_value };
+        f(this._ctx);
+    }
+}
+
+// ───────────────────── Blessed Codec Interfaces ─────────────────────
+
+#[lang("encode")]
+interface Encode {
+    fn encode(this, ref encoder: Encoder) -> status::Status;
+}
+
+#[lang("decode")]
+interface Decode {
+    fn decode(ref decoder: Decoder) -> result::Result[This, DecodeError];
+}
+
+#[lang("schema")]
+interface Schema {
+    fn schema(ref builder: SchemaBuilder);
+}
+
+// ───────────────────── Standard Impl: Text ─────────────────────
+
+impl text::Text: Encode {
+    fn encode(this, ref encoder: Encoder) -> status::Status {
+        return encoder.write_str(this.view());
+    }
+}
+
+impl text::Text: Decode {
+    fn decode(ref decoder: Decoder) -> result::Result[text::Text, DecodeError] {
+        return decoder.read_text();
+    }
+}
+
+impl text::Text: Schema {
+    fn schema(ref builder: SchemaBuilder) {
+        builder.primitive(SchemaPrimitive::String);
+    }
+}

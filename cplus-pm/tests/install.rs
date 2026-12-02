@@ -274,3 +274,155 @@ fn install_does_not_overwrite_a_package_the_project_already_vendors() {
         "install stamped a package it did not install"
     );
 }
+
+#[test]
+fn pure_toolchain_project_produces_no_lockfile_and_verifies_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("cplus");
+    let store = temp.path().join("store");
+    let project = temp.path().join("app");
+    monorepo(&repo);
+
+    write(
+        &project.join("Cplus.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\n\n\
+         [dependencies]\nstdlib = \"*\"\n",
+    );
+
+    run_install(&project, &repo, &store, &[]).expect("install failed");
+    assert!(
+        !project.join("Cplus.lock").exists(),
+        "pure toolchain (*) project must not create Cplus.lock"
+    );
+
+    cplus_pm::cli::run(vec![
+        "verify".into(),
+        project.to_string_lossy().into_owned(),
+        "--store".into(),
+        store.to_string_lossy().into_owned(),
+        "--toolchain-repo".into(),
+        "github.com/netdur/cplus".into(),
+        "--toolchain-version".into(),
+        "0.0.26".into(),
+    ])
+    .expect("verify on pure toolchain project should succeed");
+}
+
+#[test]
+fn remote_lockfile_verifies_detects_tampering_and_enforces_locked_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("cplus");
+    let store = temp.path().join("store");
+    let project = temp.path().join("app");
+    monorepo(&repo);
+
+    write(
+        &project.join("Cplus.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\n\n\
+         [dependencies]\nstdlib = \"https://github.com/acme/tools/tree/main/vendor/stdlib@0.0.26\"\n",
+    );
+
+    // 1. `--locked` before Cplus.lock exists must fail with LockMissing.
+    let err = run_install(&project, &repo, &store, &["--local", "--locked"]).unwrap_err();
+    assert!(
+        err.contains("Cplus.lock") && err.contains("missing"),
+        "expected missing lockfile error, got: {err}"
+    );
+
+    // 2. Unlocked install creates Cplus.lock with sha256 tree digest.
+    run_install(&project, &repo, &store, &["--local"]).expect("unlocked install failed");
+    let lock_path = project.join("Cplus.lock");
+    assert!(lock_path.is_file(), "remote dep must generate Cplus.lock");
+    let lock_txt = fs::read_to_string(&lock_path).unwrap();
+    assert!(lock_txt.contains("tree = \"sha256:"));
+
+    // 3. `--locked` and `verify` succeed while bytes match.
+    run_install(&project, &repo, &store, &["--local", "--locked"]).expect("locked install failed");
+    cplus_pm::cli::run(vec![
+        "verify".into(),
+        project.to_string_lossy().into_owned(),
+    ])
+    .expect("verify should pass on untampered tree");
+
+    // 4. Local tampering is caught offline by both `verify` and `install --locked`.
+    write(
+        &project.join("vendor/stdlib/src/lib/stdlib.cplus"),
+        "// TAMPERED\n",
+    );
+    let verify_err = cplus_pm::cli::run(vec![
+        "verify".into(),
+        project.to_string_lossy().into_owned(),
+    ])
+    .unwrap_err();
+    assert!(
+        verify_err.contains("tree mismatch"),
+        "expected tree mismatch from verify, got: {verify_err}"
+    );
+    let locked_err = run_install(&project, &repo, &store, &["--local", "--locked"]).unwrap_err();
+    assert!(
+        locked_err.contains("tree mismatch"),
+        "expected tree mismatch from --locked install, got: {locked_err}"
+    );
+}
+
+#[test]
+fn audit_enforces_licenses_conflicts_and_osv_advisories_with_ndjson() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("app");
+
+    write(
+        &project.join("Cplus.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\n\n\
+         [policy]\n\
+         allow-licenses = [\"MIT\", \"Apache-2.0\"]\n\
+         deny-missing-license = true\n\
+         deny-version-conflicts = true\n\n\
+         [dependencies]\n\
+         good = \"*\"\n\
+         copyleft = \"*\"\n\
+         unlicensed = \"*\"\n",
+    );
+    write(
+        &project.join("vendor/good/Cplus.toml"),
+        "[package]\nname = \"good\"\nversion = \"1.2.3\"\nlicense = \"MIT OR Apache-2.0\"\n",
+    );
+    write(
+        &project.join("vendor/copyleft/Cplus.toml"),
+        "[package]\nname = \"copyleft\"\nversion = \"0.5.0\"\nlicense = \"GPL-3.0\"\n\n\
+         [dependencies]\ngood = \"https://github.com/other/pkg/tree/main/good@2.0.0\"\n",
+    );
+    write(
+        &project.join("vendor/unlicensed/Cplus.toml"),
+        "[package]\nname = \"unlicensed\"\nversion = \"0.1.0\"\n",
+    );
+
+    let adv_path = temp.path().join("osv.json");
+    write(
+        &adv_path,
+        r#"[
+          {
+            "id": "GHSA-test-0001",
+            "summary": "Buffer overread in good 1.2.3",
+            "severity": "HIGH",
+            "affected": [
+              { "package": { "name": "good" }, "versions": ["1.2.3"] }
+            ]
+          }
+        ]"#,
+    );
+
+    let opts = cplus_pm::vendor::InstallOptions::new();
+    let report = cplus_pm::audit::audit(&project, &opts, Some(&adv_path)).unwrap();
+    assert!(report.has_errors());
+    let codes: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+    assert!(codes.contains(&"PM_DENIED_LICENSE"), "got {codes:?}");
+    assert!(codes.contains(&"PM_MISSING_LICENSE"), "got {codes:?}");
+    assert!(codes.contains(&"PM_VERSION_CONFLICT"), "got {codes:?}");
+    assert!(codes.contains(&"GHSA-test-0001"), "got {codes:?}");
+
+    let ndjson = cplus_pm::audit::format_ndjson(&report);
+    for line in ndjson.lines() {
+        let parsed: serde_json::Value = serde_json::from_str(line).expect("valid NDJSON line");
+        assert!(parsed.is_object());
+    }
+}

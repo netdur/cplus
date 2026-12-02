@@ -1,0 +1,19 @@
+[package]
+name    = "http_server"
+version = "0.1.0"
+edition = "2026"
+license = "MIT"
+
+[dependencies]
+stdlib = "*"
+http   = "*"
+json   = "*"
+
+[macos.dependencies]
+objc = "*"
+
+[ios.dependencies]
+objc = "*"
+
+[android.dependencies]
+jni = "*"

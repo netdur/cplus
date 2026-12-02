@@ -2,6 +2,7 @@
 name = "appenv"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # Paths, packaged assets and app identity. Platform files select APIs at build
 # time; the portable facade owns validation and desktop storage namespacing.

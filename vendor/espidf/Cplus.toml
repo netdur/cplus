@@ -2,6 +2,7 @@
 name    = "espidf"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # espidf — ESP-IDF bindings (esp32-xtensa): GPIO, esp_timer, sleep, UART log.
 # Heap-free wrappers for #[no_alloc] loops. No [link]: IDF/CMake links firmware.

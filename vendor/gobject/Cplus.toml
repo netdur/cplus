@@ -2,6 +2,7 @@
 name    = "gobject"
 version = "0.0.1"
 edition = "2026"
+license = "MIT"
 
 # Shared GObject runtime for generated (and hand-written) GTK-stack bindings —
 # the Linux/GNOME analog of `vendor/objc`. Where ObjC funnels every call through
