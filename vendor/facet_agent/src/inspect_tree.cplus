@@ -144,6 +144,13 @@ fn is_overridden(n: *core::Node, prop: str) -> bool {
     };
 }
 
+#[keeps(nothing)]
+fn _mk_override(n: *core::Node, window: usize, prop: str, take original: insp::Value) -> Override {
+    return Override {
+        node: n, window: window, prop: text::intern(prop), original: original,
+    };
+}
+
 // Record only the FIRST write. A second edit to the same property must not
 // overwrite the application's value with the inspector's own earlier one.
 fn ledger_record(n: *core::Node, window: usize, prop: str, take original: insp::Value) {
@@ -151,9 +158,7 @@ fn ledger_record(n: *core::Node, window: usize, prop: str, take original: insp::
         option::Option[usize]::Some(_i) => { return; }
         option::Option::None => { }
     }
-    let _s: status::Status = OVERRIDES.append(Override {
-        node: n, window: window, prop: prop, original: original,
-    });
+    let _s: status::Status = OVERRIDES.append(_mk_override(n, window, prop, original));
 }
 
 // Duplicate the record, THEN drop it. `Override` owns a `Value` which owns a

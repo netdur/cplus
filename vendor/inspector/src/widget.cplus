@@ -1801,14 +1801,12 @@ fn nudged_value(cur: insp::Value, by: f64) -> option::Option[insp::Value] {
 
 fn percent_moved(spelled: str, by: f64) -> option::Option[insp::Value] {
     if !spelled.has_suffix("%") { return option::Option[insp::Value]::None; }
-    return match spelled.drop_last(1).trim().to_f64() {
-        option::Option[f64]::Some(x) => {
-            var t: text::Text = insp::plain_num(x + by);
-            let _a: status::Status = t.append("%");
-            option::Option[insp::Value]::Some(insp::Value::Str(t))
-        }
-        option::Option::None => option::Option[insp::Value]::None,
-    };
+    if let option::Option[f64]::Some(x) = spelled.drop_last(1).trim().to_f64() {
+        var t: text::Text = insp::plain_num(x + by);
+        let _a: status::Status = t.append("%");
+        return option::Option[insp::Value]::Some(insp::Value::Str(t));
+    }
+    return option::Option[insp::Value]::None;
 }
 
 fn prop_row(prop: str, me: *u8) -> core::Node {

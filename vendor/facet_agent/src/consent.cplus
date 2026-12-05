@@ -145,14 +145,14 @@ fn deny(client: str) {
 fn pending() -> str { return PENDING.view(); }
 
 fn allow_pending() {
-    let who: text::Text = PENDING;
+    let who: text::Text = PENDING.clone();
     PENDING = text::new();
     if who.count() == 0 { return; }
     allow(who.view());
 }
 
 fn deny_pending() {
-    let who: text::Text = PENDING;
+    let who: text::Text = PENDING.clone();
     PENDING = text::new();
     if who.count() == 0 { return; }
     deny(who.view());

@@ -177,14 +177,12 @@ fn nudged_spelling(spelled: str, by: f64) -> option::Option[insp::Value] {
     // `auto` has no number to move, and inventing one would silently pin a box
     // that was sizing itself.
     if !spelled.has_suffix("%") { return option::Option[insp::Value]::None; }
-    return match spelled.drop_last(1).trim().to_f64() {
-        option::Option[f64]::Some(x) => {
-            var t: text::Text = insp::plain_num(x + by);
-            let _a: status::Status = t.append("%");
-            option::Option[insp::Value]::Some(insp::Value::Str(t))
-        }
-        option::Option::None => option::Option[insp::Value]::None,
-    };
+    if let option::Option[f64]::Some(x) = spelled.drop_last(1).trim().to_f64() {
+        var t: text::Text = insp::plain_num(x + by);
+        let _a: status::Status = t.append("%");
+        return option::Option[insp::Value]::Some(insp::Value::Str(t));
+    }
+    return option::Option[insp::Value]::None;
 }
 
 // A value in the DIFF, where a colour is the thing you would type back rather
