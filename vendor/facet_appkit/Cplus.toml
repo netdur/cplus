@@ -2,7 +2,7 @@
 name    = "facet_appkit"
 version = "0.0.1"
 edition = "2026"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 
 # facet_appkit — facet's AppKit backend.
 #

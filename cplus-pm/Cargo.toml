@@ -3,6 +3,7 @@ name = "cplus-pm"
 version = "1.0.0"
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 
 [lib]
 path = "src/lib.rs"

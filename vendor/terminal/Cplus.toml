@@ -2,7 +2,7 @@
 name    = "terminal"
 version = "0.0.1"
 edition = "2026"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 
 # Portable terminal-facing API:
 # - terminal/terminal: bounded, ANSI-aware transcript model — PORTABLE, and the

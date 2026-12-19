@@ -9282,7 +9282,7 @@ fn run_init(args: &[OsString]) -> ExitCode {
         format!(
             "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\napp_id  = \"{app_id}\"\n\n\
              [policy]\n\
-             allow-licenses       = [\"MIT\", \"Apache-2.0\", \"BSL-1.0\", \"BSD-3-Clause\"]\n\
+             allow-licenses       = [\"LicenseRef-MITNC-1.0\", \"MIT\", \"Apache-2.0\", \"BSL-1.0\", \"BSD-3-Clause\"]\n\
              deny-missing-license = true\n\n\
              {sections}[dependencies]\n\
              stdlib      = \"*\"\n\
@@ -9300,7 +9300,7 @@ fn run_init(args: &[OsString]) -> ExitCode {
         format!(
             "[package]\nname    = \"{proj_name}\"\nversion = \"0.0.1\"\nedition = \"2026\"\nlicense = \"MIT\"\napp_id  = \"{app_id}\"\n\n\
              [policy]\n\
-             allow-licenses       = [\"MIT\", \"Apache-2.0\", \"BSL-1.0\", \"BSD-3-Clause\"]\n\
+             allow-licenses       = [\"LicenseRef-MITNC-1.0\", \"MIT\", \"Apache-2.0\", \"BSL-1.0\", \"BSD-3-Clause\"]\n\
              deny-missing-license = true\n\n\
              {sections}[dependencies]\n\
              stdlib      = \"*\"\n\

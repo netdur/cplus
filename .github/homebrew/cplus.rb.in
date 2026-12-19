@@ -4,7 +4,8 @@ class Cplus < Formula
   version "@VERSION@"
   url "https://github.com/netdur/cplus/releases/download/v@VERSION@/cplus-aarch64-apple-darwin.tar.gz"
   sha256 "@SHA@"
-  license "MIT"
+  # MIT + NO CLAUDE License (MITNC-1.0) — see LICENSE
+  license :cannot_represent
 
   # Prebuilt for the tested platform only: macOS / Apple Silicon.
   depends_on :macos

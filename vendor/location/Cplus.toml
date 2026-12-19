@@ -2,7 +2,7 @@
 name    = "location"
 version = "0.0.1"
 edition = "2026"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 
 # location — where the device is, once or continuously.
 #

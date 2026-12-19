@@ -2,7 +2,7 @@
 name    = "http"
 version = "0.0.1"
 edition = "2026"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 
 # http — HTTP(S) over the platform's own client. ONE package on every platform:
 # `http/http` is the module an application imports, and the transport under it

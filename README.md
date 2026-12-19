@@ -350,4 +350,4 @@ toolchain change.
 
 ## License
 
-C+ is available under the [MIT License](LICENSE).
+C+ is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).

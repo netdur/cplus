@@ -2,7 +2,7 @@
 name    = "sensors"
 version = "0.0.1"
 edition = "2026"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 
 # sensors — accelerometer, gyroscope, magnetometer, barometer.
 #
